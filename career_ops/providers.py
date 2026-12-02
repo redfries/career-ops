@@ -232,10 +232,12 @@ def contact_leads(job, key):
     for row in rows:
         url = row["url"]
         title = row.get("title")
-        leads.setdefault(url, {"url": url, "title": title if isinstance(title, str) else None})
+        title = title if isinstance(title, str) and title.strip() else None
+        if url not in leads or (title is not None and (leads[url] is None or title < leads[url])):
+            leads[url] = title
     return {
         "verification": "unverified_search_leads",
-        "leads": [leads[url] for url in sorted(leads)],
+        "leads": [{"url": url, "title": leads[url]} for url in sorted(leads)],
     }
 
 

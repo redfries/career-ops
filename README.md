@@ -81,6 +81,8 @@ and, for contacts, a search query built from the employer name.
 ## Agent and developer reference
 
 - [AGENTS.md](AGENTS.md) gives any assistant the setup and operating instructions.
+- [Doctor check reference](docs/doctor.md) maps each diagnostic to the exact
+  input, credential, or command needed to fix it.
 - [Pipeline stage reference](docs/pipeline.md) describes stage inputs, outputs,
   decisions and recovery.
 - [Source audit](docs/source-audit.md) describes the original implementation and

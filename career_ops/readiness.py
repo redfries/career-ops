@@ -17,14 +17,40 @@ def smoke():
     }
     with tempfile.TemporaryDirectory(prefix="career-ops-") as work:
         folder, meta = engine.start_run(Path(work), raw, {"kind": "demo"})
-        result = engine.run_stages(folder, meta, raw, {"ready": True, "scope": "synthetic example"})
+        with engine.locked(folder):
+            result = engine.run_stages(folder, meta, raw, {"ready": True, "scope": "synthetic example"})
         if not result["prepared"]:
             stage = next(name for name, state in result["stages"].items() if state["state"] == "failed")
             raise InputError(f"Synthetic example failed at {stage}. {result['stages'][stage]['error']}")
+        handoff = result["handoff"]
+        answers = engine.read_record(folder / "package" / "form_answers.json")
+        expected_answers = [("portfolio", "https://example.com/portfolio", "/answers/0/answer"),
+                            ("eligibility", None, None)]
+        actual_answers = [(item["id"], item["answer"], item["source"]) for item in answers["answers"]]
+        if (actual_answers != expected_answers or handoff["unresolved_ids"] != ["eligibility"]
+                or handoff["omitted_source_paths"] != ["/skills/0", "/projects/0"]
+                or result["stages"]["contacts"]["state"] != "skipped"
+                or result["stages"]["outreach"]["state"] != "passed"):
+            raise InputError("Synthetic evidence did not match the expected form answers, omissions or stage states.")
         return {"stages": result["stages"],
                 "pages": engine.read_record(folder / "ats" / "pdf_verification.json")["pages"],
                 "unresolved_ids": result["handoff"]["unresolved_ids"],
                 "omitted_source_paths": result["handoff"]["omitted_source_paths"]}
+
+
+def check_run_storage(root):
+    runs = root / "runs"
+    if runs.exists() and not runs.is_dir():
+        raise InputError("runs/: a file occupies the application output directory.")
+    parent = runs if runs.is_dir() else root
+    try:
+        with tempfile.TemporaryDirectory(dir=parent, prefix=".career-ops-check-") as directory:
+            folder = Path(directory)
+            engine.write_atomic(folder / "check.json", engine.encoded({"writable": True}))
+            if engine.read_record(folder / "check.json") != {"writable": True}:
+                raise InputError("runs/: write verification returned unexpected data.")
+    except OSError as exc:
+        raise InputError("runs/: the workspace could not create, write, rename or remove a test file.") from exc
 
 
 def inspect(root, job_file=None, url_intake=False, posting_url=None):
@@ -57,6 +83,8 @@ def inspect(root, job_file=None, url_intake=False, posting_url=None):
 
     dependencies = check("dependencies", engine.ensure_dependencies,
                          "Install with python -m pip install -r requirements.txt.")
+    check("run_storage", lambda: check_run_storage(root),
+          "Move a file named runs out of the way, or choose a writable workspace with --workspace.")
     inputs = local_inputs(root)
     profile = check("profile", check_profile, "Run init and fill resume/profile.json using resume/README.md.")
     settings = check("settings", check_settings, "Run init and review settings.toml against examples/settings.toml.")

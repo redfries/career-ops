@@ -2,7 +2,9 @@ import contextlib
 import datetime as dt
 from io import StringIO
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -73,6 +75,61 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(confirmed["portal_state"], "candidate_confirmed_submission")
         self.assertEqual(self.invoke("confirm-applied", output["run_id"]), (confirmed, 0))
+
+    def test_local_artifacts_are_identical_across_processes(self):
+        self.populate()
+        (self.root / "settings.toml").write_text(
+            'tailoring = "select"\noutreach_draft = true\n', encoding="utf-8")
+        folders = []
+        for seed in ("7", "91"):
+            child = subprocess.run(
+                [sys.executable, "-m", "career_ops", "--workspace", str(self.root),
+                 "prepare", "--job", "jobs/job.json"],
+                cwd=readiness.EXAMPLES.parent, env={**os.environ, "PYTHONHASHSEED": seed},
+                capture_output=True, text=True, encoding="utf-8", check=True, timeout=75,
+            )
+            result = json.loads(child.stdout)
+            self.assertTrue(result["prepared"])
+            folders.append(Path(result["folder"]))
+
+        self.assertNotEqual(folders[0], folders[1])
+        for stage, names in engine.STAGES.items():
+            for name in names:
+                first, second = (folder / stage / name for folder in folders)
+                if stage == "contacts":
+                    self.assertFalse(first.exists())
+                    self.assertFalse(second.exists())
+                else:
+                    self.assertEqual(first.read_bytes(), second.read_bytes(), f"{stage}/{name}")
+
+    def test_doctor_rejects_wrong_dependency_versions_and_blocked_storage(self):
+        self.populate()
+        (self.root / "runs").write_text("occupied", encoding="utf-8")
+        with patch.object(engine, "version", return_value="0.0.0"):
+            output, code = self.invoke("doctor")
+        self.assertEqual(code, 1)
+        checks = output["checks"]
+        self.assertIn("pypdf is 0.0.0 (requires ", checks["dependencies"]["detail"])
+        self.assertIn("reportlab is 0.0.0 (requires ", checks["dependencies"]["detail"])
+        self.assertEqual(checks["run_storage"]["state"], "failed")
+        self.assertIn("a file occupies", checks["run_storage"]["detail"])
+        self.assertEqual(checks["synthetic_example"]["state"], "skipped")
+        self.assertEqual((self.root / "runs").read_text(encoding="utf-8"), "occupied")
+
+    def test_synthetic_example_checks_its_expected_answers(self):
+        stage_action = engine.stage_action
+
+        def change_answer(stage, *arguments):
+            files, reason = stage_action(stage, *arguments)
+            if stage == "package":
+                files["form_answers.json"]["answers"][1]["answer"] = "invented"
+            return files, reason
+
+        with patch.object(engine, "stage_action", side_effect=change_answer):
+            output, code = self.invoke("doctor")
+        self.assertEqual(code, 1)
+        self.assertEqual(output["checks"]["synthetic_example"]["state"], "failed")
+        self.assertIn("expected form answers", output["checks"]["synthetic_example"]["detail"])
 
     def test_preparation_blocked_until_setup_passes(self):
         output, code = self.prepare()
@@ -148,6 +205,28 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(contacts["verification"], "unverified_search_leads")
         self.assertEqual(len(contacts["leads"]), 1)
         self.assertEqual(contacts["leads"][0]["url"], "http://example.com/contact")
+
+    def test_url_resume_reuses_accepted_posting_without_refetch(self):
+        self.populate()
+        (self.root / "settings.toml").write_text('contacts = "firecrawl"\n', encoding="utf-8")
+        url = "https://example.com/jobs/123"
+        with patch.dict("os.environ", {"FIRECRAWL_API_KEY": "fc-synthetic-test-secret"}):
+            with patch.object(providers, "scrape", side_effect=[
+                ("<h1>Example Domain</h1>", "https://example.com/"), (job_html(), url),
+            ]), patch.object(providers, "search", side_effect=[[], InputError("unavailable")]):
+                failed, code = self.invoke("prepare", "--url", url)
+            self.assertEqual(code, 1, failed)
+            self.assertEqual(failed["stages"]["ingest"]["state"], "passed")
+            self.assertEqual(failed["stages"]["contacts"]["state"], "failed")
+            folder = Path(failed["folder"])
+            before = (folder / "ingest/source.json").read_bytes()
+            with patch.object(providers, "scrape", side_effect=AssertionError("unexpected refetch")), patch.object(
+                providers, "search", return_value=[]
+            ):
+                resumed, code = self.invoke("prepare", "--resume", failed["run_id"])
+        self.assertEqual(code, 0, resumed)
+        self.assertEqual(resumed["stages"]["ingest"]["attempt"], 1)
+        self.assertEqual((folder / "ingest/source.json").read_bytes(), before)
 
     def test_provider_failure_can_resume_without_rebuilding_pdf(self):
         self.populate()
@@ -294,6 +373,20 @@ class SourceAndResumeTests(unittest.TestCase):
         draft = resume.compose(parse_profile(profile), [], settings)
         with self.assertRaisesRegex(InputError, r"/candidate/name.*font.ttf"):
             resume.render_pdf(draft, settings, None)
+
+    def test_duplicate_contact_titles_have_stable_order(self):
+        job = parse_job(fixture("job.json"))
+        rows = [
+            {"url": "https://example.com/c", "title": "Third"},
+            {"url": "https://example.com/a", "title": "Z title"},
+            {"url": "https://example.com/a"},
+            {"url": "https://example.com/a", "title": "A title"},
+        ]
+        with patch.object(providers, "search", side_effect=[rows, list(reversed(rows))]):
+            initial = providers.contact_leads(job, "synthetic_key")
+            shuffled = providers.contact_leads(job, "synthetic_key")
+        self.assertEqual(initial, shuffled)
+        self.assertEqual(initial["leads"][0], {"url": "https://example.com/a", "title": "A title"})
 
     def test_non_https_posting_rejected(self):
         for url in ("http://example.com/job", "https://127.0.0.1/job", "https://name:secret@example.com/job"):

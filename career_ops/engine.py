@@ -364,12 +364,31 @@ def confirm_submission(folder):
 
 
 def ensure_dependencies():
+    requirements = Path(__file__).resolve().parents[1] / "requirements.txt"
+    try:
+        lines = read_bytes(requirements, 32_768).decode("utf-8-sig").splitlines()
+        pins = dict(line.strip().split("==", 1) for line in lines
+                    if line.strip() and not line.lstrip().startswith("#"))
+        expected = {name: pins[name] for name in DEPENDENCIES}
+    except (KeyError, ValueError) as exc:
+        raise InputError("requirements.txt: restore the version pins from the repository.") from exc
+
+    installed = {}
+    problems = []
+    for name, required in expected.items():
+        try:
+            actual = version(name)
+        except PackageNotFoundError:
+            problems.append(f"{name} is missing (requires {required}).")
+            continue
+        installed[name] = actual
+        if actual != required:
+            problems.append(f"{name} is {actual} (requires {required}).")
+    if problems:
+        raise InputError(" ".join(problems))
     try:
         import pypdf
         import reportlab
     except ImportError as exc:
-        raise InputError("Install the PDF dependencies with python -m pip install -r requirements.txt.") from exc
-    try:
-        return {"pypdf": version(pypdf.__name__), "reportlab": version(reportlab.__name__)}
-    except PackageNotFoundError as exc:
-        raise InputError("Reinstall dependencies with python -m pip install -r requirements.txt.") from exc
+        raise InputError("The PDF libraries are installed but Python cannot import them.") from exc
+    return installed

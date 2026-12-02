@@ -5,6 +5,10 @@ import json
 from pathlib import Path
 import sys
 
+if __name__ == "__main__" and sys.version_info < (3, 11):
+    sys.stdout.write(json.dumps({"error": "Use Python 3.11 or newer and reinstall requirements.txt."}) + "\n")
+    sys.exit(1)
+
 from . import engine, providers, readiness
 from .inputs import InputError, local_inputs, parse_settings, read_bytes
 

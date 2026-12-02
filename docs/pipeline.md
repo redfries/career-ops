@@ -48,6 +48,26 @@ Command-line usage errors exit 2.
   matches and source-linked artifacts. Candidate facts and stage permissions
   come from local inputs and code. The engine calls no language model.
 
+## Reproducibility
+
+With the same source inputs, settings, font, Python and pinned PDF libraries,
+local preparation uses fixed ordering and normalizes PDF metadata. A regression
+test runs the CLI twice in separate processes with different Python hash seeds
+and compares every local stage artifact byte for byte. Review recomputes
+candidate content from the source. It does not use a language model or judge
+the truth of the candidate's facts.
+
+The live exceptions are explicit. Firecrawl's content, availability and search
+results can change between requests. URL intake evaluates any structured closing
+date at fetch time and records the observation time with the source. Contact
+leads are sorted by URL, with a fixed tie-break for duplicate titles from the
+returned result set. Once these stages pass, resume uses the accepted artifacts
+and their hashes. It does not fetch an already accepted source again.
+
+Run IDs, timestamps, attempt counts and receipt hashes record individual
+executions and can differ. They do not change resume wording, selection, or
+form answers. See [the doctor reference](doctor.md) for every preflight check.
+
 ## Recovery
 
 A run snapshots its inputs. Each accepted stage is published by a single

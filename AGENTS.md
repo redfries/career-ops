@@ -2,7 +2,8 @@
 
 This repository prepares applications using a local Python engine. Read the
 [README](README.md) for setup, [the resume guide](resume/README.md) for user
-inputs, and [the stage reference](docs/pipeline.md) for receipts and recovery.
+inputs, [the doctor reference](docs/doctor.md) for exact prerequisites and fixes,
+and [the stage reference](docs/pipeline.md) for receipts and recovery.
 
 ## Guide a user through setup
 
@@ -20,6 +21,7 @@ inputs, and [the stage reference](docs/pipeline.md) for receipts and recovery.
    omission. All choices keep candidate wording.
 5. Rerun the relevant doctor check after corrections. A good synthetic demo
    is separate evidence from a valid personal profile or working provider.
+   On a pass, report which path was checked and give the matching prepare command.
 
 ## Prepare and report
 
