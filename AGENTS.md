@@ -37,6 +37,8 @@ or `reorder` mode, check the actual posting before asking for resume edits.
 
 ## Prepare and report
 
+- For every new job, start a fresh run from this project's `resume/profile.json`.
+  Each run saves its own copy of that profile and writes its PDF under `runs/RUN_ID/resume/`.
 - Run `python -m career_ops prepare --job jobs/job.json` or
   `python -m career_ops prepare --url <public-posting-url>` for a user-supplied job.
   A manually checked job file is the fallback for an unsupported URL.
