@@ -18,9 +18,11 @@ RECEIPT = "outreach_send.json"
 
 
 def mailbox(value, label):
+    if not value:
+        raise InputError(f"{label}: provide one plain email address.")
     try:
         address = Address(addr_spec=value)
-    except (ValueError, TypeError, HeaderParseError) as exc:
+    except (ValueError, TypeError, HeaderParseError, IndexError) as exc:
         raise InputError(f"{label}: provide one plain email address.") from exc
     if (len(value) > 254 or not value.isascii() or address.addr_spec != value
             or not re.fullmatch(r"[A-Za-z0-9.!#$%&'+/=?^_`{|}~-]+", address.username)
