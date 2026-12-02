@@ -1,0 +1,54 @@
+{
+  "candidate": {
+    "name": "Alex Example",
+    "email": "alex@example.com",
+    "phone": "+1 202 555 0100",
+    "headline": "Software Developer",
+    "links": ["https://example.com/portfolio"]
+  },
+  "summary": "I build small tools for reliable data processing.",
+  "skills": ["CSS", "SQL", "Python"],
+  "experience": [
+    {
+      "title": "Developer",
+      "organization": "Example Cooperative",
+      "kind": "Internship",
+      "dates": "2024-2025",
+      "bullets": ["Maintained Python import scripts.", "Reviewed SQL checks with a teammate."]
+    }
+  ],
+  "education": [
+    {
+      "degree": "BSc in Computing",
+      "institution": "Example College",
+      "dates": "2021-2024",
+      "status": "Completed",
+      "bullets": ["Coursework included databases and software testing."]
+    }
+  ],
+  "projects": [
+    {
+      "name": "Layout Library",
+      "kind": "Personal project",
+      "bullets": ["Created reusable CSS components."]
+    },
+    {
+      "name": "Dataset Audit",
+      "kind": "Academic project",
+      "url": "https://example.com/audit",
+      "bullets": ["Wrote Python checks for duplicate rows."]
+    }
+  ],
+  "additional_sections": [
+    {
+      "heading": "Community",
+      "lines": ["Volunteered as a workshop assistant."]
+    }
+  ],
+  "answers": [
+    {
+      "question": "Can you share a portfolio link?",
+      "answer": "https://example.com/portfolio"
+    }
+  ]
+}

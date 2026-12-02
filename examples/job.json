@@ -1,0 +1,12 @@
+{
+  "title": "Data Tools Developer",
+  "company": "Example Workshop",
+  "location": "Remote",
+  "url": "https://example.com/jobs/data-tools",
+  "description": "Maintain Python import scripts and monitor SQL data checks.",
+  "keywords": ["Python", "SQL"],
+  "questions": [
+    {"id": "portfolio", "question": "Can you share a portfolio link?"},
+    {"id": "eligibility", "question": "Are you authorized to work where this role is based?"}
+  ]
+}

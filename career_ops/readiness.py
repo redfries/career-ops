@@ -1,0 +1,132 @@
+"""Stand-alone readiness inspection and an isolated end-to-end example."""
+
+from pathlib import Path
+import tempfile
+
+from . import engine, providers, resume
+from .inputs import InputError, decode_json, is_public_url, local_inputs, parse_job, parse_profile, parse_settings, read_bytes
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+
+
+def smoke():
+    raw = {
+        "profile.json": read_bytes(EXAMPLES / "profile.json"),
+        "job_input.json": read_bytes(EXAMPLES / "job.json"),
+        "settings.toml": b'tailoring = "select"\noutreach_draft = true\n',
+    }
+    with tempfile.TemporaryDirectory(prefix="career-ops-") as work:
+        folder, meta = engine.start_run(Path(work), raw, {"kind": "demo"})
+        result = engine.run_stages(folder, meta, raw, {"ready": True, "scope": "synthetic example"})
+        if not result["prepared"]:
+            stage = next(name for name, state in result["stages"].items() if state["state"] == "failed")
+            raise InputError(f"Synthetic example failed at {stage}. {result['stages'][stage]['error']}")
+        return {"stages": result["stages"],
+                "pages": engine.read_record(folder / "ats" / "pdf_verification.json")["pages"],
+                "unresolved_ids": result["handoff"]["unresolved_ids"],
+                "omitted_source_paths": result["handoff"]["omitted_source_paths"]}
+
+
+def inspect(root, job_file=None, url_intake=False, posting_url=None):
+    checks = {}
+    raw = {}
+
+    def check(name, action, fix):
+        try:
+            value = action()
+        except (InputError, OSError) as exc:
+            checks[name] = {"state": "failed", "detail": str(exc) if isinstance(exc, InputError)
+                            else "A local file or directory could not be used.", "fix": fix}
+            return None
+        checks[name] = {"state": "passed"}
+        return value
+
+    def skip(name, reason):
+        checks[name] = {"state": "skipped", "detail": reason}
+
+    def read_input(name, path, limit):
+        raw[name] = read_bytes(path, limit)
+        return raw[name]
+
+    def check_profile():
+        data = read_input("profile.json", inputs["profile.json"], 1_000_000)
+        return parse_profile(decode_json(data, "resume/profile.json"))
+
+    def check_settings():
+        return parse_settings(read_input("settings.toml", inputs["settings.toml"], 32_768))
+
+    dependencies = check("dependencies", engine.ensure_dependencies,
+                         "Install with python -m pip install -r requirements.txt.")
+    inputs = local_inputs(root)
+    profile = check("profile", check_profile, "Run init and fill resume/profile.json using resume/README.md.")
+    settings = check("settings", check_settings, "Run init and review settings.toml against examples/settings.toml.")
+    if settings is not None:
+        checks["settings"]["active"] = settings.as_dict()
+    font = None
+    if inputs["font.ttf"].exists():
+        font = check("font_file", lambda: read_input("font.ttf", inputs["font.ttf"], 12_000_000),
+                     "Provide a static TrueType font at resume/font.ttf or use the default font.")
+    else:
+        skip("font_file", "No custom font selected. The default uses Windows-1252 glyphs.")
+
+    def check_job():
+        data = read_input("job_input.json", job_file, 1_000_000)
+        return parse_job(decode_json(data, "job JSON"))
+
+    def check_url():
+        if not is_public_url(posting_url):
+            raise InputError("Posting URL: use a public HTTPS job URL without login credentials.")
+
+    job = None
+    if job_file is not None:
+        job = check("job_input", check_job, "Copy verified posting details into the job file using examples/job.json.")
+    elif posting_url is not None:
+        check("job_input", check_url, "Use the employer's posting link or provide a checked job file.")
+    else:
+        skip("job_input", "No specific posting supplied for this readiness check.")
+
+    if dependencies:
+        checks["dependencies"]["versions"] = dependencies
+        example = check("synthetic_example", smoke, "Check requirements.txt and the example files, then run demo.")
+        if example:
+            checks["synthetic_example"]["evidence"] = example
+    else:
+        skip("synthetic_example", "Install PDF dependencies first.")
+
+    def own_resume():
+        terms = resume.taxonomy(job, profile)["terms"] if job is not None else []
+        draft = resume.compose(profile, terms, settings)
+        pdf = resume.render_pdf(draft, settings, font)
+        return resume.verify_pdf(pdf, draft, settings, terms)["pages"]
+
+    if dependencies and profile and settings and checks["font_file"]["state"] != "failed":
+        pages = check("candidate_pdf", own_resume, "Use the PDF error to correct the indicated resume or settings field.")
+        if pages:
+            checks["candidate_pdf"]["pages"] = pages
+            checks["candidate_pdf"]["scope"] = "supplied job" if job else "baseline without a job"
+    else:
+        skip("candidate_pdf", "Fix the dependency, profile, settings or font check first.")
+
+    contacts = settings is not None and settings.contacts == "firecrawl"
+    key = None
+    if url_intake or contacts:
+        key = check("firecrawl_key", lambda: providers.credential(root), providers.KEY_HELP)
+    else:
+        skip("firecrawl_key", "Neither URL intake nor Firecrawl contact research was selected.")
+    provider_results = {}
+    if key and all(item["state"] != "failed" for item in checks.values()):
+        provider_results = providers.probe(key, url_intake, contacts)
+
+    for name, selected in (("firecrawl_scrape", url_intake), ("firecrawl_search", contacts)):
+        if name in provider_results:
+            error = provider_results[name]
+            checks[name] = ({"state": "failed", "detail": error,
+                             "fix": "Fix the Firecrawl error and rerun doctor."}
+                            if error else {"state": "passed"})
+        elif selected:
+            skip(name, "Fix the failed local or credential checks to run the live example.")
+        else:
+            skip(name, "This provider operation is disabled for this check.")
+
+    return {"ready": all(item["state"] != "failed" for item in checks.values()),
+            "checks": checks}, raw, key

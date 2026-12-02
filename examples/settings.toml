@@ -1,0 +1,9 @@
+# preserve keeps source order. reorder sorts skills and projects by literal matches.
+# select may also omit unmatched skills or projects when their list has a match.
+tailoring = "preserve"
+max_pages = 2
+paper = "a4"
+
+# Set to "firecrawl" for source-linked contact leads.
+contacts = "off"
+outreach_draft = false
