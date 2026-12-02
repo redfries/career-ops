@@ -25,7 +25,7 @@ def taxonomy(job, profile):
     for phrase in job["keywords"]:
         requested.setdefault(normalized(phrase), phrase)
     for skill in profile["skills"]:
-        if phrase_in(skill, job["description"]):
+        if skill not in profile.get("memory", {}).get("omit_skills", []) and phrase_in(skill, job["description"]):
             requested.setdefault(normalized(skill), skill)
     return {"terms": list(requested.values()),
             "interpretation": "user-provided keywords and literal skill mentions"}
@@ -38,15 +38,19 @@ def compose(profile, terms, settings):
     def add(text, path=None, style="body", keep_next=False):
         rows.append({"text": text, "source": path, "style": style, "keep_next": keep_next})
 
-    def choose(group, content):
+    def choose(group, content, name):
         items = profile[group]
+        preferences = profile.get("memory", {})
+        keep = set(preferences.get(f"keep_{group}", []))
+        hide = set(preferences.get(f"omit_{group}", []))
         ranked = [(i, item, sum(phrase_in(term, content(item)) for term in terms))
-                  for i, item in enumerate(items)]
+                  for i, item in enumerate(items) if name(item) not in hide]
+        omitted.extend(f"/{group}/{i}" for i, item in enumerate(items) if name(item) in hide)
         if settings.tailoring == "preserve":
             return ranked
         if settings.tailoring == "select" and any(row[2] for row in ranked):
-            omitted.extend(f"/{group}/{i}" for i, _, score in ranked if not score)
-            ranked = [row for row in ranked if row[2]]
+            omitted.extend(f"/{group}/{i}" for i, item, score in ranked if not score and name(item) not in keep)
+            ranked = [row for row in ranked if row[2] or name(row[1]) in keep]
         return sorted(ranked, key=lambda row: (-row[2], row[0]))
 
     def bullets(entry, base):
@@ -65,10 +69,10 @@ def compose(profile, terms, settings):
     if "summary" in profile:
         add("Summary", style="heading", keep_next=True)
         add(profile["summary"], "/summary")
-    if profile["skills"]:
+    skills = choose("skills", lambda item: item, lambda item: item)
+    if skills:
         add("Skills", style="heading", keep_next=True)
         # Use one line when it fits, retaining a pointer for each source item.
-        skills = choose("skills", lambda item: item)
         rows.append({"text": ", ".join(item for _, item, _ in skills),
                      "source": [f"/skills/{i}" for i, _, _ in skills],
                      "style": "body", "keep_next": False})
@@ -86,9 +90,9 @@ def compose(profile, terms, settings):
                 [f"{base}/{key}" for key in lines], "entry", bool(entry["bullets"]))
             bullets(entry, base)
 
-    if profile["projects"]:
+    projects = choose("projects", lambda item: " ".join([item["name"], *item["bullets"]]), lambda item: item["name"])
+    if projects:
         add("Projects", style="heading", keep_next=True)
-        projects = choose("projects", lambda item: " ".join([item["name"], *item["bullets"]]))
         for i, entry, _ in projects:
             base = f"/projects/{i}"
             add(f"{entry['name']} | {entry['kind']}", [f"{base}/name", f"{base}/kind"], "entry",

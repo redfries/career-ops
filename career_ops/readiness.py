@@ -3,7 +3,7 @@
 from pathlib import Path
 import tempfile
 
-from . import engine, providers, resume
+from . import apify, engine, outreach, providers, resume
 from .inputs import InputError, decode_json, is_public_url, local_inputs, parse_job, parse_profile, parse_settings, read_bytes
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
@@ -54,7 +54,8 @@ def check_run_storage(root):
         raise InputError("runs/: the workspace could not create, write, rename or remove a test file.") from exc
 
 
-def inspect(root, job_file=None, url_intake=False, posting_url=None):
+def inspect(root, job_file=None, url_intake=False, posting_url=None, job_data=None,
+            check_apify=False, check_resend=False):
     checks = {}
     raw = {}
 
@@ -88,6 +89,8 @@ def inspect(root, job_file=None, url_intake=False, posting_url=None):
           "Move a file named runs out of the way, or choose a writable workspace with --workspace.")
     inputs = local_inputs(root)
     profile = check("profile", check_profile, "Run init and fill resume/profile.json using resume/README.md.")
+    if profile is not None:
+        checks["profile"]["memory"] = {name: len(values) for name, values in profile.get("memory", {}).items()}
     settings = check("settings", check_settings, "Run init and review settings.toml against examples/settings.toml.")
     if settings is not None:
         checks["settings"]["active"] = settings.as_dict()
@@ -99,20 +102,53 @@ def inspect(root, job_file=None, url_intake=False, posting_url=None):
         skip("font_file", "No custom font selected. The default uses Windows-1252 glyphs.")
 
     def check_job():
-        data = read_input("job_input.json", job_file, 1_000_000)
-        return parse_job(decode_json(data, "job JSON"))
+        raw["job_input.json"] = job_data if job_data is not None else read_bytes(job_file)
+        return parse_job(decode_json(raw["job_input.json"], "job JSON"))
 
     def check_url():
         if not is_public_url(posting_url):
             raise InputError("Posting URL: use a public HTTPS job URL without login credentials.")
 
     job = None
-    if job_file is not None:
+    if job_file is not None or job_data is not None:
         job = check("job_input", check_job, "Copy verified posting details into the job file using examples/job.json.")
     elif posting_url is not None:
         check("job_input", check_url, "Use the employer's posting link or provide a checked job file.")
     else:
         skip("job_input", "No specific posting supplied for this readiness check.")
+
+    use_resend = check_resend or (settings is not None and settings.outreach_send)
+    contacts = use_resend or (settings is not None and settings.contacts == "firecrawl")
+    use_scrape = url_intake or use_resend
+    key = None
+    if use_scrape or contacts:
+        key = check("firecrawl_key", lambda: providers.credential(root), providers.KEY_HELP)
+    else:
+        skip("firecrawl_key", "Neither URL intake nor Firecrawl contact research was selected.")
+
+    if use_resend:
+        check("resend_key", lambda: outreach.credential(root), outreach.KEY_HELP)
+        check("resend_sender", lambda: outreach.sender(root), outreach.SENDER_HELP)
+        if checks["resend_key"]["state"] == "passed" and checks["resend_sender"]["state"] == "passed":
+            checks["resend_sender"]["detail"] = "Local settings passed. Check domain verification in Resend."
+        if profile:
+            check("resend_reply_to", lambda: outreach.mailbox(profile["candidate"]["email"], "candidate.email"),
+                  "Use a plain reply-to mailbox in resume/profile.json.candidate.email.")
+        else:
+            skip("resend_reply_to", "Fix the profile first.")
+    else:
+        for name in ("resend_key", "resend_sender", "resend_reply_to"):
+            skip(name, "Resend outreach is off.")
+
+    if check_apify:
+        token = check("apify_token", lambda: apify.credential(root), apify.TOKEN_HELP)
+        if token:
+            check("apify_account", lambda: apify.probe(token), "Check the Apify token, permissions and network.")
+        else:
+            skip("apify_account", "Set the Apify token first.")
+    else:
+        skip("apify_token", "Select doctor --apify to check discovery access.")
+        skip("apify_account", "Apify discovery was not selected.")
 
     if dependencies:
         checks["dependencies"]["versions"] = dependencies
@@ -138,17 +174,11 @@ def inspect(root, job_file=None, url_intake=False, posting_url=None):
     else:
         skip("candidate_pdf", "Fix the dependency, profile, settings or font check first.")
 
-    contacts = settings is not None and settings.contacts == "firecrawl"
-    key = None
-    if url_intake or contacts:
-        key = check("firecrawl_key", lambda: providers.credential(root), providers.KEY_HELP)
-    else:
-        skip("firecrawl_key", "Neither URL intake nor Firecrawl contact research was selected.")
     provider_results = {}
     if key and all(item["state"] != "failed" for item in checks.values()):
-        provider_results = providers.probe(key, url_intake, contacts)
+        provider_results = providers.probe(key, use_scrape, contacts)
 
-    for name, selected in (("firecrawl_scrape", url_intake), ("firecrawl_search", contacts)):
+    for name, selected in (("firecrawl_scrape", use_scrape), ("firecrawl_search", contacts)):
         if name in provider_results:
             error = provider_results[name]
             checks[name] = ({"state": "failed", "detail": error,

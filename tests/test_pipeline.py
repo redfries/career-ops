@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from career_ops import engine, providers, readiness, resume
+from career_ops import apify, engine, outreach, providers, readiness, resume
 from career_ops.__main__ import main
 from career_ops.inputs import InputError, Settings, parse_job, parse_profile
 
@@ -76,6 +76,196 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(confirmed["portal_state"], "candidate_confirmed_submission")
         self.assertEqual(self.invoke("confirm-applied", output["run_id"]), (confirmed, 0))
+
+    def test_discovery_reuses_direct_job_record_and_prepares_one_new_job(self):
+        self.populate()
+        source = fixture("job.json") | {"url": "https://www.linkedin.com/jobs/view/analyst-12345?trk=feed"}
+        (self.root / "jobs/job.json").write_bytes(engine.encoded(source))
+        manual, code = self.prepare()
+        self.assertEqual(code, 0, manual)
+        self.assertEqual(self.invoke("confirm-applied", manual["run_id"])[1], 0)
+
+        rows = [
+            {"jobUrl": "https://uk.linkedin.com/jobs/view/12345?utm_source=example", "title": "Duplicate"},
+            {"jobUrl": "https://example.com/jobs?utm_source=feed&jobId=2", "jobTitle": "Synthetic Engineer",
+             "company": {"name": "Example Company"}, "descriptionHtml": "<div>Python and SQL</div>"},
+            {"jobUrl": "https://example.com/jobs?jobId=3", "title": "Different posting"},
+            {"url": "http://example.com/invalid"},
+        ]
+        with patch.dict(os.environ, {"APIFY_API_TOKEN": "apify_synthetic_fixture"}), \
+                patch.object(apify, "request", side_effect=[(rows[:2], 4), (rows[2:], 4)] * 2) as fetch:
+            first, code = self.invoke("discover", "--dataset", "ExampleDataset")
+            self.assertEqual(code, 0, first)
+            self.assertEqual((first["added"], first["duplicates"], first["skipped_invalid_url"]), (2, 1, 1))
+            second, code = self.invoke("discover", "--dataset", "ExampleDataset")
+            self.assertEqual(code, 0, second)
+            self.assertEqual((second["added"], second["duplicates"]), (0, 3))
+            self.assertIn("offset=2", fetch.call_args_list[1].args[0])
+
+        queued = self.invoke("queue", "list", "--state", "queued")[0]["jobs"]
+        self.assertEqual(len(queued), 2)
+        with patch.object(providers, "request_api", side_effect=AssertionError("unexpected Firecrawl")):
+            result, code = self.invoke("prepare", "--next")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["job_id"], queued[0]["id"])
+        run = Path(result["folder"])
+        self.assertEqual(engine.read_record(run / "ingest/job.json")["description"], "Python and SQL")
+        self.assertEqual(engine.read_record(run / "ingest/source.json")["origin_ref"], "dataset:ExampleDataset")
+        self.assertEqual(self.invoke("queue", "list", "--state", "queued")[0]["jobs"], queued[1:])
+        applied = self.invoke("queue", "list", "--state", "applied")[0]["jobs"]
+        self.assertEqual([job["id"] for job in applied], [manual["job_id"]])
+
+    def test_actor_custom_mapping_and_interrupted_queue_run(self):
+        self.populate()
+        options = ("discover", "--actor", "owner/job-actor", "--input", "jobs/actor.json", "--url-field", "job.link")
+        (self.root / "jobs/actor.json").write_bytes(engine.encoded({"query": "synthetic"}))
+        source = fixture("job.json")
+        row = {"job": {"link": source.pop("url")}, **source}
+        with patch.dict(os.environ, {"APIFY_API_TOKEN": "apify_synthetic_fixture"}), \
+                patch.object(apify, "request", return_value=([row], 1)) as fetch:
+            result, code = self.invoke(*options)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["added"], 1)
+        fetch.assert_called_once_with("actors/owner~job-actor/run-sync-get-dataset-items?format=json",
+                                      "apify_synthetic_fixture", {"query": "synthetic"}, timeout=315)
+
+        start = engine.start_run
+
+        def interrupt_before_publication(root, raw, source, check, **kwargs):
+            if source["kind"] == "queue":
+                raise KeyboardInterrupt
+            return start(root, raw, source, check, **kwargs)
+
+        with patch.object(engine, "start_run", side_effect=interrupt_before_publication), \
+                self.assertRaises(KeyboardInterrupt):
+            self.invoke("prepare", "--next")
+        self.assertEqual(len(self.invoke("queue", "list", "--state", "queued")[0]["jobs"]), 1)
+
+        run_stages = engine.run_stages
+
+        def interrupt_after_publication(folder, meta, raw, key=None):
+            if meta["source"]["kind"] == "queue":
+                raise KeyboardInterrupt
+            return run_stages(folder, meta, raw, key)
+
+        with patch.object(engine, "run_stages", side_effect=interrupt_after_publication), \
+                self.assertRaises(KeyboardInterrupt):
+            self.invoke("prepare", "--next")
+        [job] = self.invoke("queue", "list", "--state", "incomplete")[0]["jobs"]
+        self.assertEqual(self.invoke("prepare", "--next"), ({"prepared": False, "queue_empty": True}, 0))
+        result, code = self.invoke("prepare", "--resume", job["run_id"])
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["job_id"], job["id"])
+
+    def test_queue_indexes_pre_existing_runs(self):
+        self.populate()
+        job_file = self.root / "jobs/job.json"
+        check, raw, key = readiness.inspect(self.root, job_file=job_file)
+        folder, meta = engine.start_run(self.root, raw, {"kind": "file", "path": str(job_file)}, check)
+        engine.run_stages(folder, meta, raw, key)
+
+        [job] = self.invoke("queue", "list", "--state", "prepared")[0]["jobs"]
+        self.assertEqual(job["run_id"], folder.name)
+        self.assertEqual(job["title"], fixture("job.json")["title"])
+        result, code = self.invoke("queue", "add", "--url", fixture("job.json")["url"] + "?utm_medium=search")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result, {"job_id": job["id"], "added": False})
+
+    def test_saved_memory_controls_selection_and_stays_out_of_the_pdf(self):
+        self.populate()
+        profile_file = self.root / "resume/profile.json"
+        profile = fixture("profile.json")
+        profile["memory"].update(notes=["Private preference"], keep_skills=["CSS"],
+                                 omit_skills=["SQL"], omit_projects=["Layout Library"])
+        profile_file.write_bytes(engine.encoded(profile))
+        (self.root / "settings.toml").write_text('tailoring = "select"\n', encoding="utf-8")
+        result, code = self.prepare()
+        self.assertEqual(code, 0, result)
+        folder = Path(result["folder"])
+        content = engine.read_record(folder / "resume/resume_content.json")
+        text = [row["text"] for row in content["rows"]]
+        self.assertIn("Python, CSS", text)
+        self.assertNotIn("Layout Library | Personal project", text)
+        self.assertNotIn("Private preference", text)
+        self.assertEqual(content["omitted_source_paths"], ["/skills/1", "/projects/0"])
+        self.assertTrue(engine.read_record(folder / "ats/pdf_verification.json")["canonical_text_match"])
+        profile["memory"]["omit_skills"].append("CSS")
+        profile_file.write_bytes(engine.encoded(profile))
+        result, code = self.prepare()
+        self.assertEqual(code, 1)
+        self.assertIn("both kept and omitted", result["readiness"]["checks"]["profile"]["detail"])
+
+    def test_doctor_blocks_outreach_without_required_settings(self):
+        self.populate()
+        (self.root / "settings.toml").write_text("outreach_send = true\n", encoding="utf-8")
+        with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "", "RESEND_API_KEY": "", "RESEND_FROM_EMAIL": ""}), \
+                patch.object(providers, "request_api", side_effect=AssertionError("unexpected Firecrawl")), \
+                patch.object(outreach, "send_request", side_effect=AssertionError("unexpected email")):
+            result, code = self.prepare()
+        self.assertEqual(code, 1, result)
+        self.assertFalse(result["prepared"])
+        self.assertFalse((self.root / "runs").exists())
+        checks = result["readiness"]["checks"]
+        for name in ("firecrawl_key", "resend_key", "resend_sender"):
+            self.assertEqual(checks[name]["state"], "failed", checks[name])
+
+    def test_resend_preview_requires_public_evidence_and_exact_approval(self):
+        self.populate()
+        (self.root / "settings.toml").write_text("outreach_send = true\n", encoding="utf-8")
+        public_url = "https://example.com/team"
+        contact = self.root / "jobs/contact.json"
+        contact.write_bytes(engine.encoded({"name": "Riley Example", "email": "riley@example.com",
+                                            "source_url": public_url}))
+        settings = {"FIRECRAWL_API_KEY": "fc-synthetic-fixture", "RESEND_API_KEY": "re_synthetic_fixture",
+                    "RESEND_FROM_EMAIL": "sender@example.com"}
+        with patch.dict(os.environ, settings), \
+                patch.object(providers, "search", return_value=[{"url": public_url, "title": "Careers"}]), \
+                patch.object(providers, "scrape", return_value=("<title>Example Domain</title>", "https://example.com/")), \
+                patch.object(providers, "contact_page", side_effect=[
+                    ("Riley Example riley@example.com.invalid", public_url),
+                    ("Riley Example, recruiter. Email riley@example.com", public_url),
+                ]), patch.object(outreach, "send_request", side_effect=[
+                    InputError("Interrupted"), "example-message-id",
+                ]) as request:
+            prepared, code = self.prepare()
+            self.assertEqual(code, 0, prepared)
+            request.assert_not_called()
+            run_id = prepared["run_id"]
+            preview_args = ("preview-outreach", run_id, "--contact", "jobs/contact.json")
+            failed, code = self.invoke(*preview_args)
+            self.assertEqual(code, 1)
+            self.assertIn("exact work email", failed["error"])
+            preview, code = self.invoke(*preview_args)
+            self.assertEqual(code, 0, preview)
+            self.assertEqual(preview["email"]["to"], ["riley@example.com"])
+            self.assertEqual(preview["email"]["reply_to"], fixture("profile.json")["candidate"]["email"])
+            self.assertIn("Riley Example", preview["email"]["text"])
+            send_args = ("send-outreach", run_id, "--approve")
+            self.assertEqual(self.invoke(*send_args, "wrong")[1], 1)
+            request.assert_not_called()
+            self.assertEqual(self.invoke(*send_args, preview["approval_sha256"])[1], 1)
+            receipt, code = self.invoke(*send_args, preview["approval_sha256"])
+            self.assertEqual(code, 0, receipt)
+            self.assertEqual(receipt["message_id"], "example-message-id")
+            self.assertEqual(self.invoke(*send_args, preview["approval_sha256"]), (receipt, 0))
+            self.assertEqual(request.call_count, 2)
+            self.assertEqual(request.call_args_list[0], request.call_args_list[1])
+            self.assertEqual(request.call_args.args[0], preview["email"])
+        status, code = self.invoke("status", run_id)
+        self.assertEqual(code, 0, status)
+        self.assertEqual(status["outreach_send"], receipt)
+
+    def test_apify_doctor_checks_account_without_starting_an_actor(self):
+        self.populate()
+        token = "apify_synthetic_fixture"
+        with patch.dict(os.environ, {"APIFY_API_TOKEN": token}), \
+                patch.object(apify, "request", return_value=({"data": {"id": "account", "email": "private"}}, None)) as fetch:
+            result, code = self.invoke("doctor", "--apify")
+        self.assertEqual(code, 0, result)
+        self.assertEqual(result["checks"]["apify_account"]["state"], "passed")
+        self.assertNotIn(token, json.dumps(result))
+        self.assertNotIn("private", json.dumps(result))
+        fetch.assert_called_once_with("users/me", token, expect_items=False)
 
     def test_startup_initializes_missing_files_and_runs_doctor(self):
         self.populate()
@@ -233,6 +423,7 @@ class PipelineTests(unittest.TestCase):
         self.populate()
         (self.root / "settings.toml").write_text('contacts = "firecrawl"\noutreach_draft = true\n', encoding="utf-8")
         url = "https://example.com/jobs/123"
+        employer_url = "https://example.com/careers/123"
 
         def api(action, payload, _):
             if action == "search":
@@ -242,10 +433,12 @@ class PipelineTests(unittest.TestCase):
                 ]}
             if payload["url"] == "https://example.com/":
                 html = "<h1>Example Domain</h1>"
+                source_url = payload["url"]
             else:
                 self.assertEqual(payload["formats"], ["rawHtml"])
                 html = job_html()
-            return {"rawHtml": html, "metadata": {"statusCode": 200, "sourceURL": payload["url"]}}
+                source_url = employer_url
+            return {"rawHtml": html, "metadata": {"statusCode": 200, "sourceURL": source_url}}
 
         with patch.dict("os.environ", {"FIRECRAWL_API_KEY": "fc-synthetic-test-secret"}), patch.object(
             providers, "request_api", side_effect=api
@@ -253,7 +446,9 @@ class PipelineTests(unittest.TestCase):
             output, code = self.invoke("prepare", "--url", url)
         self.assertEqual(code, 0, output)
         self.assertEqual(api_calls.call_count, 4)
-        self.assertEqual(output["handoff"]["portal_url"], url)
+        self.assertEqual(output["handoff"]["portal_url"], employer_url)
+        recorded, code = self.invoke("queue", "add", "--url", employer_url)
+        self.assertEqual((recorded, code), ({"job_id": output["job_id"], "added": False}, 0))
         self.assertFalse(output["handoff"]["questions_supplied"])
         self.assertEqual(output["stages"]["contacts"]["state"], "passed")
         self.assertEqual(output["stages"]["outreach"]["state"], "passed")

@@ -7,3 +7,6 @@ paper = "a4"
 # Set to "firecrawl" for source-linked contact leads.
 contacts = "off"
 outreach_draft = false
+
+# Enables Firecrawl contact research and a draft. Sending needs separate approval.
+outreach_send = false

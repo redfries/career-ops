@@ -82,7 +82,7 @@ def write_atomic(path, data):
 
 
 @contextmanager
-def locked(folder):
+def locked(folder, busy_message="This application run is already active."):
     with (folder / ".lock").open("a+b") as file:
         file.seek(0, 2)
         if file.tell() == 0:
@@ -94,13 +94,13 @@ def locked(folder):
             try:
                 msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
             except OSError as exc:
-                raise InputError("This application run is already active.") from exc
+                raise InputError(busy_message) from exc
         else:
             import fcntl
             try:
                 fcntl.flock(file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
-                raise InputError("This application run is already active.") from exc
+                raise InputError(busy_message) from exc
         yield  # Closing the descriptor releases the OS lock, including after a crash.
 
 
@@ -122,10 +122,10 @@ def run_folder(root, run_id):
     return folder
 
 
-def start_run(root, raw, source, readiness):
+def start_run(root, raw, source, readiness, *, run_id=None):
     if readiness.get("ready") is not True:
         raise InputError("Readiness must pass before creating a run.")
-    run_id = uuid4().hex
+    run_id = run_id or uuid4().hex
     runs = root / "runs"
     runs.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=runs, prefix=".new-") as directory:
@@ -160,12 +160,12 @@ def load_run(folder):
     ):
         raise InputError("Missing accepted readiness evidence in the run manifest.")
     source = meta.get("source")
-    if not isinstance(source, dict) or source.get("kind") not in ("file", "url", "demo"):
+    if not isinstance(source, dict) or source.get("kind") not in ("file", "url", "demo", "queue"):
         raise InputError("This run has invalid source information.")
     inputs = meta.get("inputs")
     allowed = {"profile.json", "settings.toml", "font.ttf", "job_input.json"}
     required = {"profile.json", "settings.toml"}
-    if source["kind"] in ("file", "demo"):
+    if source["kind"] in ("file", "demo", "queue"):
         required.add("job_input.json")
     if (not isinstance(inputs, dict) or not required <= inputs.keys() <= allowed
             or (source["kind"] == "url" and "job_input.json" in inputs)):
@@ -284,8 +284,11 @@ def stage_action(stage, inputs):
             job = providers.job_from_posting(evidence["jobposting"], evidence["source_url"], observed_at)
         else:
             job = parse_job(load("inputs/job_input.json"))
-            evidence = {"method": "user_supplied", "source_url": job["url"],
+            intake = load("run.json#source")
+            evidence = {"method": intake.get("origin", "user_supplied"), "source_url": job["url"],
                         "job_input_sha256": digest(inputs["inputs/job_input.json"])}
+            if intake.get("origin_ref"):
+                evidence["origin_ref"] = intake["origin_ref"]
         return {"job.json": job, "source.json": evidence}, None
 
     if stage == "taxonomy":
@@ -335,7 +338,7 @@ def stage_action(stage, inputs):
     if stage == "cockpit":
         draft = load(DRAFT)
         form = load(FORM)
-        return {"handoff.json": {
+        handoff = {
             "portal_url": load(JOB)["url"],
             "resume_pdf": "resume/resume.pdf",
             "form_answers": "package/form_answers.json",
@@ -346,7 +349,10 @@ def stage_action(stage, inputs):
             "questions_supplied": form["questions_supplied"],
             "unresolved_ids": form["unresolved_ids"],
             "omitted_source_paths": draft["omitted_source_paths"],
-        }}, None
+        }
+        if settings.outreach_send:
+            handoff["outreach_state"] = "pending_contact_review"
+        return {"handoff.json": handoff}, None
 
     raise ValueError(f"Unknown stage {stage}")
 
@@ -451,6 +457,8 @@ def report(folder):
     prepared = len(accepted) == len(STAGES)
     result = {"run_id": meta["run_id"], "folder": str(folder), "prepared": prepared,
               "stages": outcomes, "portal_state": "candidate_submission_pending"}
+    if "job_id" in meta["source"]:
+        result["job_id"] = meta["source"]["job_id"]
     if prepared:
         handoff = read_record(folder / "cockpit" / "handoff.json")
         result["handoff"] = handoff

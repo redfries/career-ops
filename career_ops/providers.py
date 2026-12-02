@@ -20,22 +20,31 @@ MANUAL = "Copy the verified job details into jobs/job.json and run prepare --job
 
 
 def credential(root):
-    value = os.environ.get("FIRECRAWL_API_KEY")
+    return provider_credential(root, "FIRECRAWL_API_KEY", "Firecrawl", KEY_HELP)
+
+
+def provider_credential(root, name, provider, help_text):
+    value = local_setting(root, name)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{12,200}", value) or "your_" in value.lower():
+        raise InputError(f"{provider} credential missing or malformed. {help_text}")
+    return value
+
+
+def local_setting(root, name):
+    value = os.environ.get(name)
     if value is None and (root / ".env").exists():
         try:
             lines = read_bytes(root / ".env", 32_768).decode("utf-8-sig").splitlines()
         except UnicodeError as exc:
             raise InputError(".env: save the file as UTF-8.") from exc
         values = [match.group(1).strip() for line in lines
-                  if (match := re.fullmatch(r"\s*FIRECRAWL_API_KEY\s*=\s*(.*)", line))]
+                  if (match := re.fullmatch(rf"\s*{name}\s*=\s*(.*)", line))]
         if len(values) > 1:
-            raise InputError(".env: keep one FIRECRAWL_API_KEY assignment.")
+            raise InputError(f".env: keep one {name} assignment.")
         value = values[0] if values else ""
     value = (value or "").strip()
     if len(value) > 1 and value[0] == value[-1] and value[0] in "\"'":
         value = value[1:-1]
-    if not re.fullmatch(r"[A-Za-z0-9_-]{12,200}", value) or "your_" in value.lower():
-        raise InputError(f"Firecrawl credential missing or malformed. {KEY_HELP}")
     return value
 
 
@@ -230,10 +239,12 @@ def observe_contacts(job, key):
     company = " ".join(re.findall(r"[^\W_]+", job["company"]))[:160]
     if not company:
         raise InputError("Contact search needs a company name with letters or digits.")
-    query = f'"{company}" careers recruitment contact'
+    query = f'"{company}" recruiter hiring careers talent acquisition contact'
     rows = search(query, key)
-    return {"query": query, "rows": [{"url": row["url"], "title": row.get("title")}
-                                     for row in rows]}
+    return {"query": query, "rows": [
+        {"url": row["url"], "title": row.get("title"), "description": row.get("description")}
+        for row in rows
+    ]}
 
 
 def contact_leads(rows):
@@ -242,12 +253,32 @@ def contact_leads(rows):
         url = row["url"]
         title = row.get("title")
         title = title if isinstance(title, str) and title.strip() else None
-        if url not in leads or (title is not None and (leads[url] is None or title < leads[url])):
-            leads[url] = title
+        description = row.get("description")
+        description = description.strip()[:600] if isinstance(description, str) else ""
+        record = {"url": url, "title": title}
+        if description:
+            record["description"] = description
+        rank = (title is None, title or "", not description, description)
+        if url not in leads or rank < leads[url][0]:
+            leads[url] = (rank, record)
     return {
         "verification": "unverified_search_leads",
-        "leads": [{"url": url, "title": leads[url]} for url in sorted(leads)],
+        "leads": [leads[url][1] for url in sorted(leads)],
     }
+
+
+def contact_page(url, key):
+    result = request_api("scrape", {
+        "url": url, "formats": ["markdown"], "onlyMainContent": False, "maxAge": 0, "timeout": 25_000,
+    }, key)
+    metadata = result.get("metadata")
+    markdown = result.get("markdown")
+    if not isinstance(metadata, dict) or metadata.get("statusCode") != 200 or not isinstance(markdown, str):
+        raise InputError("Firecrawl could not read the public contact page. Supply a current HTTPS source.")
+    final_url = metadata.get("sourceURL") or metadata.get("url")
+    if not is_public_url(final_url):
+        raise InputError("Firecrawl did not return a public HTTPS contact source.")
+    return markdown, final_url
 
 
 def probe(key, url_intake, contacts):

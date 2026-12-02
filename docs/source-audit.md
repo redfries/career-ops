@@ -13,7 +13,7 @@ implementation starts from a clean history and uses synthetic fixtures.
 | PDF verification (`verify_ats_pdf.py`) | PyMuPDF extraction, two pages, contact/date checks and region-specific term policy. | Use pypdf to compare the entire text layer to expected content, keep an explicit maximum page count, and report literal keyword counts as term lists. |
 | Contact research (orchestrator) | Firecrawl search, employer queries and possible MX heuristics. A provider failure is distinct from an empty search. | Keep source links as unverified leads; on failure fix the provider or start a fresh run with contacts off. |
 | Package (`provenance.py`) | Canonical screening draft and evidence pointers. Unknown fields remain unresolved. | Match exact question text against user-confirmed answers and expose unresolved fields. |
-| Outreach (`send_resend_email.py`) | Optional authorized Resend action, checked bundle, recipient and durable intent. Legacy defaults included personal sender and reply-to data. | Public edition produces a reviewable draft. The candidate handles messaging. |
+| Outreach (`send_resend_email.py`) | Optional authorized Resend action, checked bundle, recipient and durable intent. Legacy defaults included personal sender and reply-to data. | The prepared run provides a draft. A public contact source and approval of an exact preview precede Resend sending. |
 | Handoff (orchestrator and application service) | Run receipts, artifacts and a tracker workflow. Portal submission is performed by the candidate. | Report the accepted run and offer local recording of a confirmed submission. |
 
 The original workflow also had isolated workers, parallel contact/resume work,
@@ -28,9 +28,9 @@ own sources.
 | Where it appeared | Prerequisites | Status in the public engine |
 |---|---|---|
 | Known-link intake and contact research | `FIRECRAWL_API_KEY`, network and provider credits | Optional, checked for the selected capability |
-| Discovery scripts | `APIFY_API_TOKEN` for Apify and `FIRECRAWL_API_KEY` for selected scrape scripts | Separate from application preparation. Import one verified posting via the job file. [Apify token setup](https://docs.apify.com/integrations/api) |
+| Discovery scripts | `APIFY_API_TOKEN` for Apify and `FIRECRAWL_API_KEY` for selected scrape scripts | Optional Apify discovery now imports Actor or dataset results into the local SQLite queue. [Apify token setup](https://docs.apify.com/integrations/api) |
 | Historical Notion guidance | `NOTION_API_KEY` and `NOTION_DATABASE_ID` | No Notion dependency |
-| Original checked outbound email | `RESEND_API_KEY`, sender and reply-to settings, explicit authorization | Candidate handles sending. [Resend API key permissions](https://resend.com/changelog/new-api-key-permissions) |
+| Original checked outbound email | `RESEND_API_KEY`, sender and reply-to settings, explicit authorization | Optional sending uses local sender settings, the candidate's reply-to address, and their approval of the exact message. [Resend API key permissions](https://resend.com/changelog/new-api-key-permissions) |
 | Renderer and PDF check | Personal LaTeX layout, Tectonic and PyMuPDF | Portable PDF dependencies plus an optional user-supplied font |
 | Optional MCP host | Local Python process and additional MCP runtime | Same public CLI with any host that can invoke it |
 

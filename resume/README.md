@@ -15,6 +15,30 @@ The engine reads the structured file. See [a filled example](../examples/profile
 | `projects` | Array with `name`, `kind`, optional `url`, and optional `bullets` |
 | `additional_sections` | Array with `heading` and an array of `lines` for certifications, activities or other confirmed content |
 | `answers` | Optional array with exact `question` text and your verified `answer`. Use an answer only when it is accurate wherever that exact text occurs. |
+| `memory` | Saved background notes and choices for skills and projects across applications. |
+
+## Save your preferences
+
+Add this optional object to `resume/profile.json`. Use your own exact skill
+and project names from the same file.
+
+```json
+{
+  "memory": {
+    "notes": ["Prefer data tooling roles. Check with me before using old project metrics."],
+    "keep_skills": ["SQL"],
+    "omit_skills": ["CSS"],
+    "keep_projects": ["Dataset Audit"],
+    "omit_projects": ["Layout Library"]
+  }
+}
+```
+
+Notes are for you and your agent to consult. Add facts you want printed to
+the relevant resume section. A keep choice retains that item in `select`
+mode even when the current job has no matching term. An omit choice leaves
+the item off in every mode and appears in the omissions report. Doctor
+flags unknown names, names that match several entries, and opposing choices.
 
 Provide at least one resume content section. Omit unknown optional text fields
 and use empty arrays for sections you have yet to fill. Dates and employment

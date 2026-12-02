@@ -50,5 +50,12 @@
       "question": "Can you share a portfolio link?",
       "answer": "https://example.com/portfolio"
     }
-  ]
+  ],
+  "memory": {
+    "notes": ["Prefer roles that involve maintaining data tools."],
+    "keep_skills": [],
+    "omit_skills": [],
+    "keep_projects": [],
+    "omit_projects": []
+  }
 }

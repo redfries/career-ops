@@ -54,6 +54,7 @@ def is_public_url(value, *, allow_http=False):
     if not isinstance(value, str) or len(value) > 2048 or re.search(r"[\s\\\x00-\x1f\x7f]", value):
         return False
     try:
+        value.encode("utf-8")
         url = urlsplit(value)
         host = (url.hostname or "").encode("idna").decode("ascii").lower()
         valid_port = url.port in (None, 80 if url.scheme == "http" else 443)
@@ -119,7 +120,7 @@ def parse_profile(data, label="resume/profile.json"):
     fields = Fields(label)
     groups = {"candidate", "summary", "skills", "experience", "education", "projects",
               "additional_sections", "answers"}
-    source = fields.obj(data, "", groups)
+    source = fields.obj(data, "", groups | {"memory"})
     person = fields.obj(source.get("candidate"), ".candidate", {"name", "email", "phone", "links", "headline"})
     candidate = {
         "name": fields.text(person.get("name"), ".candidate.name", 120),
@@ -177,6 +178,29 @@ def parse_profile(data, label="resume/profile.json"):
         fields.issue("", "add at least one confirmed resume section. See resume/README.md.")
     if len({item["question"] for item in result["answers"]}) != len(result["answers"]):
         fields.issue(".answers", "use each exact question only once.")
+    if "memory" in source:
+        preference_keys = {"notes", "keep_skills", "omit_skills", "keep_projects", "omit_projects"}
+        memory = fields.obj(source["memory"], ".memory", preference_keys)
+        preferences = {
+            "notes": fields.array(memory.get("notes", []), ".memory.notes",
+                                  lambda value, path: fields.text(value, path, 1500, multiline=True)),
+        }
+        names = {"skills": result["skills"], "projects": [item["name"] for item in result["projects"]]}
+        for group, available in names.items():
+            for action in ("keep", "omit"):
+                key = f"{action}_{group}"
+                path = f".memory.{key}"
+                selected = fields.array(memory.get(key, []), path, fields.text)
+                if len(selected) != len(set(selected)) or any(available.count(item) != 1 for item in selected):
+                    fields.issue(path, "use distinct names that each match exactly one saved item.")
+                preferences[key] = selected
+            if set(preferences[f"keep_{group}"]) & set(preferences[f"omit_{group}"]):
+                fields.issue(f".memory.omit_{group}", "an item cannot be both kept and omitted.")
+        has_other_sections = any(result.get(group) for group in ("summary", "experience", "education", "additional_sections"))
+        has_visible_items = any(set(available) - set(preferences[f"omit_{group}"]) for group, available in names.items())
+        if any(names.values()) and not (has_other_sections or has_visible_items):
+            fields.issue(".memory", "leave at least one confirmed resume section visible.")
+        result["memory"] = preferences
     return fields.done(result)
 
 
@@ -213,6 +237,7 @@ class Settings:
     paper: str = "a4"
     contacts: str = "off"
     outreach_draft: bool = False
+    outreach_send: bool = False
 
     def as_dict(self):
         return asdict(self)
@@ -234,11 +259,14 @@ def parse_settings(data):
         "paper": ("a4", "letter"),
         "contacts": ("off", "firecrawl"),
         "outreach_draft": (True, False),
+        "outreach_send": (True, False),
     }
     for key, values in choices.items():
         if type(config[key]) is not type(values[0]) or config[key] not in values:
             fields.issue(f".{key}", f"choose {' or '.join(str(value).lower() for value in values)}.")
     fields.done(config)
+    if config["outreach_send"]:
+        config.update(contacts="firecrawl", outreach_draft=True)
     return Settings(**config)
 
 
