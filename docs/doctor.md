@@ -6,6 +6,7 @@ example for each requested Firecrawl capability after the local checks pass.
 
 | What you want to check | Command |
 |---|---|
+| Start a session, create missing templates and check baseline readiness | `python -m career_ops` |
 | Local setup and baseline resume | `python -m career_ops doctor` |
 | Setup and the exact resume selection for a checked job file | `python -m career_ops doctor --job jobs/job.json` |
 | Setup and the ability to fetch a public job URL | `python -m career_ops doctor --url` |
@@ -15,6 +16,10 @@ example for each requested Firecrawl capability after the local checks pass.
 fetched by `prepare --url <posting-url>` after preflight passes. When
 `contacts = "firecrawl"` in `settings.toml`, every doctor invocation also checks
 the search capability. The provider tests may consume credits.
+
+For URL intake with `select` or `reorder`, the `candidate_pdf` check is
+marked skipped until the posting is available. The resume and PDF verification
+stages then enforce the configured page limit and extracted text for that job.
 
 ## What the doctor checks
 
@@ -41,7 +46,7 @@ appeared in the original checkout.
 The CLI prints JSON with `ready` and a `checks` object. A `failed` check
 contains `detail` and `fix`, and multiple invalid fields can appear in one
 detail. A `skipped` check states whether the capability was disabled, had no
-input, or depended on a failed check. A synthetic pass shows the engine can
+input, needs the fetched posting, or depended on a failed check. A synthetic pass shows the engine can
 process its fixture. The candidate PDF and provider checks supply their own
 evidence.
 

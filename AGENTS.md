@@ -7,6 +7,18 @@ and [the stage reference](docs/pipeline.md) for receipts and recovery.
 
 ## Guide a user through setup
 
+At the beginning of a session, use the Career Ops doctor result supplied by
+the SessionStart hook. If the host did not supply it, run `python -m career_ops`
+from the project root with the project's interpreter. This creates missing
+templates and checks baseline readiness. Use the job-specific command below
+when a posting is supplied.
+
+Prefer `.venv/Scripts/python.exe` on Windows or `.venv/bin/python` on
+macOS/Linux if that environment exists. Read the CLI's exit code and JSON.
+A hook summary names failed checks. Run the matching doctor command to get
+their exact details. If a baseline PDF exceeds the page limit in `select`
+or `reorder` mode, check the actual posting before asking for resume edits.
+
 1. Run `python -m career_ops init` to create missing templates. It keeps existing files.
    Use the Python interpreter where `requirements.txt` was installed.
 2. Run `python -m career_ops doctor`. Add `--url` to check known-link fetching,
@@ -39,6 +51,15 @@ and [the stage reference](docs/pipeline.md) for receipts and recovery.
   `python -m career_ops prepare --resume RUN_ID` only with unchanged source
   inputs and engine. Changed profile, job, settings, font, or engine means a fresh run.
   Use `python -m career_ops status RUN_ID` to verify accepted receipts.
+- A preflight failure returns `prepared: false` with `readiness.checks`.
+  A later stage failure returns a run ID, stage states and the recorded error.
+  Resume an unchanged run from the first unaccepted stage, including preflight
+  if the process stopped immediately after run creation. Allow at most three
+  attempts per stage. Treat a receipt verification error as a failed run.
+- Treat a skipped PDF check in URL preflight as deferred when selection or
+  ordering depends on the job. Report verification from the accepted ATS
+  artifact. For a posting with no supplied form questions, remind the
+  candidate to check the portal even if the unresolved list is empty.
 - Keep real profile, job files, local settings, keys and outputs in the ignored
   paths created by `init`. Keep examples synthetic.
 - The candidate submits the application and handles any email. Record submission

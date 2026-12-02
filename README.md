@@ -1,97 +1,94 @@
 # Career Ops
 
-Prepare a resume and application package for one job at a time. A local Python
-engine checks your setup, renders a resume from confirmed facts, verifies the PDF
-text, and records what each stage did. Use it from a terminal, Codex, Claude Code,
-Antigravity, or another agent with local shell access.
+Career Ops prepares a resume PDF and a set of application answers for one job. You supply your resume facts and the posting. A local Python engine builds the files, checks the PDF against your facts, and lists any questions you still need to answer. You review the results and submit the application yourself.
 
-## Start here
+**For a first application, use the job-file option.** It works offline after installation, uses no API key, and lets you check exactly what the engine will read. Agents use the same commands as people.
 
-In an agent, start with: “Read AGENTS.md, run the readiness check, and guide me
-through the fields or credentials I still need to supply.”
+## 1. Start the project
 
-Open this repository in your terminal or agent. Use Python 3.11 or later.
-Install the dependencies in a virtual environment if your Python installation
-requires one. Use the same interpreter for the remaining commands
-(`py -3` on Windows or `python3` on macOS/Linux if `python` is unavailable).
+Open a terminal in the repository. Use Python 3.11 or later. These commands create a local Python environment, install the pinned libraries, and start the setup check.
 
-```sh
-python -m pip install -r requirements.txt
-python -m career_ops init
-python -m career_ops doctor
+**Windows PowerShell**
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe -m career_ops
 ```
 
-1. Fill in **`resume/profile.json`** using your verified resume facts. The
-   [resume guide](resume/README.md) maps each field to what you need to supply.
-2. Review **`settings.toml`**. `preserve` keeps all content and order.
-   `reorder` sorts skills and projects by literal job matches. `select` also
-   omits unmatched items in those lists when the list has at least one match.
-   All three modes keep exact candidate wording. The maximum PDF length is one
-   or two pages, with two as the default.
-3. Choose your input. Copy a posting into **`jobs/job.json`** using the filled
-   [job example](examples/job.json), or give the engine a public posting URL.
-4. Run the matching command. Preparation runs preflight automatically.
+**macOS or Linux**
 
-| Use case | Command |
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m career_ops
+```
+
+In the commands below, `python` means the same interpreter you used above. Running `python -m career_ops` creates any missing local templates and runs **doctor**, the setup check. On a first run, expect `"ready": false` and a list of fields to fill. Existing inputs are preserved.
+
+To see the engine complete a sample application before entering your details, run `python -m career_ops demo`. The demo uses a temporary folder and synthetic facts.
+
+## 2. Fill in two files
+
+| Local file | What to enter |
 |---|---|
-| Check a specific job file | `python -m career_ops doctor --job jobs/job.json` |
-| Check readiness for URL intake | `python -m career_ops doctor --url` |
-| Prepare a checked job file | `python -m career_ops prepare --job jobs/job.json` |
-| Prepare a posting URL | `python -m career_ops prepare --url "https://employer.example.com/job/123"` |
-| Try the engine with synthetic data | `python -m career_ops demo` |
-| Verify an existing bundle | `python -m career_ops status RUN_ID` |
-| Resume after an execution failure | `python -m career_ops prepare --resume RUN_ID` |
+| `resume/profile.json` | Your name, email and at least one resume section. Add optional screening answers only when you can confirm them. See the [field guide](resume/README.md) and [filled profile example](examples/profile.json). |
+| `jobs/job.json` | The title, company, public HTTPS posting link and job description. For application questions, add each exact prompt with a unique ID. See the [filled job example](examples/job.json). |
 
-The doctor runs a complete synthetic application in a temporary folder, checks
-your own inputs, and renders and extracts a temporary PDF. It prompts for
-missing material by file and field. When starting with a job URL, preflight
-checks your baseline resume and URL-fetch capability. The job-specific PDF
-is verified during preparation. A manual job file enables the exact same
-job-specific selection during preflight.
+The default `settings.toml` keeps your wording and order, with a two-page limit. You can leave it as created. To change how the resume is tailored, choose one of these modes.
 
-## API keys
+| Mode | Effect on your resume |
+|---|---|
+| `preserve` | Keeps all content in its original order. |
+| `reorder` | Moves skills and projects with more literal job matches toward the top. Ties keep their original order. |
+| `select` | Applies the same ordering. Within each list, if any items match, it keeps the matches and reports the omissions. A list with zero matches stays intact. |
 
-| Operation | Credential | Where to put it |
-|---|---|---|
-| Job file, resume, review, form package, outreach draft, handoff, synthetic demo | None | Use local inputs |
-| Fetch a supplied URL or enable contact leads with `contacts = "firecrawl"` | `FIRECRAWL_API_KEY` | Create a [Firecrawl API key](https://www.firecrawl.dev/app/api-keys). Add it to local `.env` or your process environment. |
+All modes use your recorded wording. You can set `max_pages` to `1` or `2`, choose A4 or letter paper, and enable an optional outreach draft. The [settings example](examples/settings.toml) shows the exact field names.
 
-Enabled Firecrawl operations are tested on a fixed public example. Those calls
-may use provider credits. The real URL path reads a single employer-provided
-`JobPosting` entry from HTML. If the page requires login or does not expose one
-usable entry, use a job file you have checked. Contact research returns source
-links as leads for human review. Apify, Notion, Resend, agent API keys and a
-LaTeX installation are unnecessary for this release.
+## 3. Prepare an application
 
-## Review the result
+```sh
+python -m career_ops prepare --job jobs/job.json
+```
 
-Each successful command prints a run ID, a local folder and paths to the PDF,
-PDF verification, source-backed form answers, and optional artifacts. The
-handoff also lists resume omissions and unanswered questions. Review the
-employer's application page and submit directly. If you want to record a
-completed submission, run `python -m career_ops confirm-applied RUN_ID` after
-submitting.
+Preparation runs doctor on the supplied job. If a prerequisite fails, read the failed check's `detail` and `fix`, update the indicated file, and run the command again. To check the same inputs without creating a run, use `python -m career_ops doctor --job jobs/job.json`. The [doctor reference](docs/doctor.md) explains each check.
 
-Keep your personal profile, settings, job inputs and outputs in the ignored
-paths created by `init`. These files and the run snapshots contain your data.
-The local flow keeps the resume and screening answers on your machine. When
-Firecrawl is enabled, it receives the supplied URL, the fixed example requests
-and, for contacts, a search query built from the employer name.
+**If you have a URL instead**, put your Firecrawl key in local `.env` as the value of `FIRECRAWL_API_KEY`, or set it in your environment. Replace the quoted placeholder with the employer's actual link.
 
-## Agent and developer reference
+```sh
+python -m career_ops prepare --url "PUBLIC_HTTPS_POSTING_URL"
+```
 
-- [AGENTS.md](AGENTS.md) gives any assistant the setup and operating instructions.
-- [Doctor check reference](docs/doctor.md) maps each diagnostic to the exact
-  input, credential, or command needed to fix it.
-- [Pipeline stage reference](docs/pipeline.md) describes stage inputs, outputs,
-  decisions and recovery.
-- [Source audit](docs/source-audit.md) describes the original implementation and
-  what changed in this public release.
-- Run `python -m unittest discover -s tests -v` for isolated regression checks.
+URL intake requires one usable employer `JobPosting` entry. If the page is unsupported, use the checked job file. URL intake supplies the posting link and job details. Use the job file when you want to include portal questions. Setting `contacts = "firecrawl"` also requires the key. Doctor probes enabled provider capabilities on public examples, which may consume credits. [Get a Firecrawl key](https://www.firecrawl.dev/app/api-keys)
 
-The command line is the common integration across agents. Claude Code loads a
-small `CLAUDE.md` import, and Antigravity supports a root `AGENTS.md`.
-Hosts with restricted terminal or network access may require permission for the
-relevant command. The repository needs no hosted workflow service.
-[Claude Code project memory](https://code.claude.com/docs/en/memory) ·
-[Antigravity workspace rules](https://antigravity.google/docs/rules/)
+## 4. Review the result
+
+A successful preparation prints `"prepared": true`, a `run_id`, the local `folder` and a `handoff`. Open these files inside that folder.
+
+| File | What to review |
+|---|---|
+| `resume/resume.pdf` | Your final resume as the employer will see it. |
+| `package/form_answers.json` | Answers matched to your confirmed profile by exact question text. An unknown answer is `null`. |
+| `cockpit/handoff.json` | The posting link, omitted resume items, unresolved question IDs and paths to any optional drafts or unverified contact leads. |
+| `ats/pdf_verification.json` | Page count, extracted-text check and literal keyword matches. |
+
+Check the live portal for additional requirements, including questions absent from the supplied posting. Submit directly when ready. After you submit, you can record that fact locally with `python -m career_ops confirm-applied RUN_ID`. Replace `RUN_ID` with the ID printed by preparation.
+
+## Running this with a coding agent
+
+Codex, Claude Code and Antigravity have project-level session-start hooks. An enabled hook creates missing templates, runs doctor using the repository's `.venv` when available, and sends a short readiness result to the agent. Codex asks you to trust the hook in `/hooks` or Settings → Hooks. The launchers need Git and Python on PATH (`python` for Windows, Claude Code and Antigravity, or `python3` for Codex on macOS/Linux). A host without an active hook can run `python -m career_ops` directly. [Codex hooks](https://learn.chatgpt.com/docs/hooks) · [Claude Code hooks](https://code.claude.com/docs/en/hooks) · [Antigravity hooks](https://antigravity.google/docs/hooks)
+
+| When the agent sees | What it should do |
+|---|---|
+| A failed startup or job-specific check | Read `checks` from doctor or `readiness.checks` from prepare. Name the missing file, field or credential. Ask the candidate for unknown facts and have them enter keys locally. |
+| A ready baseline | Use the supplied job file or URL with `prepare`. The selected posting gets its own preflight. A synthetic demo pass establishes only that the example worked. |
+| A failed stage with a run ID | Inspect `python -m career_ops status RUN_ID`. After a transient issue clears, use `python -m career_ops prepare --resume RUN_ID`. A changed profile, posting file, setting, font or engine requires a fresh preparation. |
+| A completed handoff | Report the actual stage states, PDF, answers, omissions, unresolved fields and portal link. The candidate handles submission and email. Record a submission only after explicit confirmation. |
+
+Doctor and preparation share the same readiness check. The ten preparation stages run in a fixed order. Each consumes one bundle of named inputs and publishes one receipt listing its outputs. Receipts include input and output hashes and the preceding receipt's hash. `status` verifies them before reporting the handoff.
+
+The engine calls no LLM. Given the same local inputs and runtime, offline application artifacts are reproducible. Live posting content, search results and expiry decisions can vary with fetch time. Accepted live stages save the observation they used, and recovery reuses it. Run IDs, receipt hashes and execution timestamps identify individual runs.
+
+Keep your profile, keys, job files, settings and runs in their Git-ignored local paths. The offline workflow keeps candidate data on the machine. Enabled Firecrawl operations send the supplied posting URL, capability probes, or a search query based on the employer name.
+
+For exact operating instructions, stage inputs and outputs, exit codes, retry limits and older-run compatibility, see [AGENTS.md](AGENTS.md) and the [pipeline reference](docs/pipeline.md). For the original workflow and the scope of this implementation, see the [source audit](docs/source-audit.md). Run the local regression suite with `python -m unittest discover -s tests -v`.

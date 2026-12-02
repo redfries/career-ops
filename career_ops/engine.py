@@ -15,7 +15,7 @@ from uuid import uuid4
 from . import providers, resume
 from .inputs import InputError, decode_json, parse_job, parse_profile, parse_settings, read_bytes
 
-CONTRACT = 1
+CONTRACT = 2
 STAGES = {
     "preflight": ("readiness.json",),
     "ingest": ("job.json", "source.json"),
@@ -31,6 +31,28 @@ STAGES = {
 OPTIONAL = {"contacts", "outreach"}
 ATTEMPTS = 3
 DEPENDENCIES = ("pypdf", "reportlab")
+
+# Each worker receives one bundle containing only these named inputs.
+PROFILE = "inputs/profile.json"
+SETTINGS = "inputs/settings.toml"
+FONT = "inputs/font.ttf"
+JOB = "ingest/job.json"
+TERMS = "taxonomy/keywords.json"
+DRAFT = "resume/resume_content.json"
+PDF = "resume/resume.pdf"
+FORM = "package/form_answers.json"
+STAGE_INPUTS = {
+    "preflight": ("run.json#readiness",),
+    "ingest": ("run.json#source", "inputs/job_input.json"),
+    "taxonomy": (JOB, PROFILE),
+    "resume": (PROFILE, SETTINGS, TERMS, FONT),
+    "review": (PROFILE, SETTINGS, TERMS, DRAFT),
+    "ats": (SETTINGS, TERMS, DRAFT, PDF),
+    "contacts": (SETTINGS, JOB),
+    "package": (PROFILE, JOB),
+    "outreach": (SETTINGS, JOB, PROFILE),
+    "cockpit": (SETTINGS, JOB, DRAFT, FORM),
+}
 
 
 def now():
@@ -100,7 +122,9 @@ def run_folder(root, run_id):
     return folder
 
 
-def start_run(root, raw, source):
+def start_run(root, raw, source, readiness):
+    if readiness.get("ready") is not True:
+        raise InputError("Readiness must pass before creating a run.")
     run_id = uuid4().hex
     runs = root / "runs"
     runs.mkdir(exist_ok=True)
@@ -114,7 +138,7 @@ def start_run(root, raw, source):
         meta = {
             "contract": CONTRACT, "run_id": run_id, "created_at": now().isoformat(),
             "source": source, "inputs": {name: digest(data) for name, data in raw.items()},
-            "runtime": runtime_fingerprint(),
+            "runtime": runtime_fingerprint(), "readiness": readiness,
         }
         (staging / "run.json").write_bytes(encoded(meta))
         folder = runs / run_id
@@ -128,9 +152,13 @@ def read_record(path):
 
 def load_run(folder):
     meta = read_record(folder / "run.json")
-    if (not isinstance(meta, dict) or meta.get("contract") != CONTRACT
+    if (not isinstance(meta, dict) or meta.get("contract") not in (1, CONTRACT)
             or meta.get("run_id") != folder.name):
         raise InputError("This run has an invalid or unsupported manifest.")
+    if meta["contract"] == CONTRACT and (
+        not isinstance(meta.get("readiness"), dict) or meta["readiness"].get("ready") is not True
+    ):
+        raise InputError("Missing accepted readiness evidence in the run manifest.")
     source = meta.get("source")
     if not isinstance(source, dict) or source.get("kind") not in ("file", "url", "demo"):
         raise InputError("This run has invalid source information.")
@@ -151,7 +179,42 @@ def load_run(folder):
     return meta, raw
 
 
-def verify_receipts(folder, meta):
+def skip_reason(stage, settings):
+    if stage == "contacts" and settings.contacts == "off":
+        return "Contact research is disabled in settings.toml."
+    if stage == "outreach" and not settings.outreach_draft:
+        return "Outreach drafting is disabled in settings.toml."
+    return None
+
+
+def input_hashes(stage, meta, accepted, settings):
+    paths = (SETTINGS,) if skip_reason(stage, settings) else STAGE_INPUTS[stage]
+    result = {}
+    for path in paths:
+        if path.startswith("run.json#"):
+            result[path] = digest(encoded(meta[path.split("#")[1]]))
+        else:
+            parent, name = path.split("/")
+            if parent == "inputs":
+                if name in meta["inputs"]:
+                    result[path] = meta["inputs"][name]
+            else:
+                result[path] = accepted[parent]["artifacts"][name]
+    return result
+
+
+def previous_hash(accepted):
+    if accepted:
+        return digest(encoded(next(reversed(accepted.values()))))
+    return None
+
+
+def needs_observation(stage, meta, settings):
+    return ((stage == "ingest" and meta["source"]["kind"] == "url")
+            or (stage == "contacts" and settings.contacts == "firecrawl"))
+
+
+def verify_receipts(folder, meta, settings):
     accepted = {}
     gap = False
     run_hash = digest(encoded(meta))
@@ -168,6 +231,21 @@ def verify_receipts(folder, meta):
                 or not 1 <= receipt["attempt"] <= ATTEMPTS):
             raise InputError(f"Invalid {stage} receipt. Start a fresh run.")
         state = receipt.get("state")
+        record_files = {"receipt.json"}
+        if meta["contract"] == CONTRACT:
+            reason = skip_reason(stage, settings)
+            sources = input_hashes(stage, meta, accepted, settings)
+            if needs_observation(stage, meta, settings):
+                snapshot = path / "observation.json"
+                if snapshot.is_symlink():
+                    raise InputError(f"Invalid observation location at {stage}.")
+                sources[f"{stage}/observation.json"] = digest(read_bytes(snapshot, 16_000_000))
+                record_files.add("observation.json")
+            if (receipt.get("inputs") != sources
+                    or "previous_receipt_sha256" not in receipt
+                    or receipt["previous_receipt_sha256"] != previous_hash(accepted)
+                    or state != ("skipped" if reason else "passed") or receipt.get("reason") != reason):
+                raise InputError(f"Invalid {stage} handoff. Start a fresh run.")
         if state == "passed":
             expected = set(files)
         elif state == "skipped" and stage in OPTIONAL and isinstance(receipt.get("reason"), str):
@@ -176,7 +254,7 @@ def verify_receipts(folder, meta):
             raise InputError(f"Invalid {stage} outcome. Start a fresh run.")
         hashes = receipt.get("artifacts")
         if (not isinstance(hashes, dict) or set(hashes) != expected
-                or {file.name for file in path.iterdir()} != expected | {"receipt.json"}):
+                or {file.name for file in path.iterdir()} != expected | record_files):
             raise InputError(f"Unexpected files in {stage}. Start a fresh run.")
         for filename in expected:
             artifact = path / filename
@@ -186,51 +264,55 @@ def verify_receipts(folder, meta):
     return accepted
 
 
-def stage_action(stage, folder, meta, raw, profile, settings, readiness, key):
-    def load(parent, name):
-        return read_record(folder / parent / name)
+def stage_action(stage, inputs):
+    def load(path):
+        return decode_json(inputs[path], path)
 
     if stage == "preflight":
-        if not readiness or not readiness["ready"]:
-            raise InputError("Readiness must pass before preparation.")
-        return {"readiness.json": readiness}, None
+        return {"readiness.json": inputs["run.json#readiness"]}, None
+
+    settings = parse_settings(inputs[SETTINGS]) if SETTINGS in inputs else None
+    reason = skip_reason(stage, settings)
+    if reason:
+        return {}, reason
+    profile = parse_profile(load(PROFILE)) if PROFILE in inputs else None
 
     if stage == "ingest":
-        if meta["source"]["kind"] == "url":
-            job, evidence = providers.intake(meta["source"]["url"], key, now())
+        if "ingest/observation.json" in inputs:
+            evidence = load("ingest/observation.json")
+            observed_at = dt.datetime.fromisoformat(evidence["observed_at"])
+            job = providers.job_from_posting(evidence["jobposting"], evidence["source_url"], observed_at)
         else:
-            job = parse_job(decode_json(raw["job_input.json"], "job JSON"))
+            job = parse_job(load("inputs/job_input.json"))
             evidence = {"method": "user_supplied", "source_url": job["url"],
-                        "job_input_sha256": digest(raw["job_input.json"])}
+                        "job_input_sha256": digest(inputs["inputs/job_input.json"])}
         return {"job.json": job, "source.json": evidence}, None
 
     if stage == "taxonomy":
-        return {"keywords.json": resume.taxonomy(load("ingest", "job.json"), profile)}, None
+        return {"keywords.json": resume.taxonomy(load(JOB), profile)}, None
 
     if stage == "resume":
-        terms = load("taxonomy", "keywords.json")["terms"]
+        terms = load(TERMS)["terms"]
         draft = resume.compose(profile, terms, settings)
         return {"resume_content.json": draft,
-                "resume.pdf": resume.render_pdf(draft, settings, raw.get("font.ttf"))}, None
+                "resume.pdf": resume.render_pdf(draft, settings, inputs.get(FONT))}, None
 
     if stage == "review":
-        draft = load("resume", "resume_content.json")
-        terms = load("taxonomy", "keywords.json")["terms"]
+        draft = load(DRAFT)
+        terms = load(TERMS)["terms"]
         return {"canonical_review.json": resume.review(draft, profile, terms, settings)}, None
 
     if stage == "ats":
-        draft = load("resume", "resume_content.json")
-        terms = load("taxonomy", "keywords.json")["terms"]
-        pdf = read_bytes(folder / "resume" / "resume.pdf", 16_000_000)
+        draft = load(DRAFT)
+        terms = load(TERMS)["terms"]
+        pdf = inputs[PDF]
         return {"pdf_verification.json": resume.verify_pdf(pdf, draft, settings, terms)}, None
 
     if stage == "contacts":
-        if settings.contacts == "off":
-            return {}, "Contact research is disabled in settings.toml."
-        return {"contact_leads.json": providers.contact_leads(load("ingest", "job.json"), key)}, None
+        return {"contact_leads.json": providers.contact_leads(load("contacts/observation.json")["rows"])}, None
 
     if stage == "package":
-        job = load("ingest", "job.json")
+        job = load(JOB)
         stored = {item["question"]: (i, item["answer"]) for i, item in enumerate(profile["answers"])}
         answers = []
         for question in job["questions"]:
@@ -245,18 +327,16 @@ def stage_action(stage, folder, meta, raw, profile, settings, readiness, key):
         }}, None
 
     if stage == "outreach":
-        if not settings.outreach_draft:
-            return {}, "Outreach drafting is disabled in settings.toml."
-        job = load("ingest", "job.json")
+        job = load(JOB)
         name = profile["candidate"]["name"]
         message = f"Hello,\n\nI am interested in the {job['title']} role at {job['company']}.\n\nRegards,\n{name}\n"
         return {"outreach_draft.txt": message.encode("utf-8")}, None
 
     if stage == "cockpit":
-        draft = load("resume", "resume_content.json")
-        form = load("package", "form_answers.json")
+        draft = load(DRAFT)
+        form = load(FORM)
         return {"handoff.json": {
-            "portal_url": load("ingest", "job.json")["url"],
+            "portal_url": load(JOB)["url"],
             "resume_pdf": "resume/resume.pdf",
             "form_answers": "package/form_answers.json",
             "pdf_verification": "ats/pdf_verification.json",
@@ -283,10 +363,34 @@ def last_attempt(folder, stage):
     return record
 
 
-def run_stages(folder, meta, raw, readiness=None, key=None):
-    profile = parse_profile(decode_json(raw["profile.json"], "resume/profile.json"))
+def collect_inputs(folder, stage, meta, accepted, settings, key):
+    hashes = input_hashes(stage, meta, accepted, settings)
+    inputs = {}
+    for path, expected in hashes.items():
+        if path.startswith("run.json#"):
+            data = encoded(meta[path.split("#")[1]])
+        else:
+            data = read_bytes(folder / path, 16_000_000)
+        if digest(data) != expected:
+            raise InputError(f"Input changed at {path}. Start a fresh run.")
+        inputs[path] = data
+    if needs_observation(stage, meta, settings):
+        if stage == "ingest":
+            observation = providers.observe_posting(meta["source"]["url"], key, now())
+        else:
+            observation = providers.observe_contacts(decode_json(inputs[JOB], JOB), key)
+        path = f"{stage}/observation.json"
+        data = encoded(observation)
+        if len(data) > 16_000_000:
+            raise InputError(f"{stage} provider observation exceeds the run file size limit.")
+        inputs[path] = data
+        hashes[path] = digest(data)
+    return inputs, hashes
+
+
+def run_stages(folder, meta, raw, key=None):
     settings = parse_settings(raw["settings.toml"])
-    accepted = verify_receipts(folder, meta)
+    accepted = verify_receipts(folder, meta, settings)
     run_hash = digest(encoded(meta))
     for stage, outputs in STAGES.items():
         if stage in accepted:
@@ -299,26 +403,34 @@ def run_stages(folder, meta, raw, readiness=None, key=None):
         record = {"attempt": number, "state": "attempting"}
         write_atomic(status_file, encoded(record))
         try:
-            artifacts, reason = stage_action(stage, folder, meta, raw, profile, settings, readiness, key)
-            expected = set() if reason and stage in OPTIONAL else set(outputs)
-            if set(artifacts) != expected or (reason and stage not in OPTIONAL):
+            inputs, hashes_in = collect_inputs(folder, stage, meta, accepted, settings, key)
+            artifacts, reason = stage_action(stage, inputs)
+            expected_reason = skip_reason(stage, settings)
+            expected = set() if expected_reason else set(outputs)
+            if reason != expected_reason or set(artifacts) != expected:
                 raise InputError(f"{stage} did not produce the expected files.")
             with tempfile.TemporaryDirectory(dir=folder, prefix=".work-") as work:
                 publication = Path(work) / "commit"
                 publication.mkdir()
+                if f"{stage}/observation.json" in inputs:
+                    (publication / "observation.json").write_bytes(inputs[f"{stage}/observation.json"])
                 hashes = {}
                 for name, artifact in artifacts.items():
                     content = artifact if isinstance(artifact, bytes) else encoded(artifact)
+                    if len(content) > 16_000_000:
+                        raise InputError(f"{stage}/{name} exceeds the run file size limit.")
                     (publication / name).write_bytes(content)
                     hashes[name] = digest(content)
                 receipt = {
                     "run_sha256": run_hash, "stage": stage, "attempt": number,
                     "state": "skipped" if reason else "passed", "artifacts": hashes,
+                    "inputs": hashes_in, "previous_receipt_sha256": previous_hash(accepted),
                 }
                 if reason:
                     receipt["reason"] = reason
                 (publication / "receipt.json").write_bytes(encoded(receipt))
                 publication.rename(folder / stage)
+                accepted[stage] = receipt
         except (InputError, OSError, ValueError) as exc:
             message = str(exc) if isinstance(exc, InputError) else f"{stage}: local processing failed ({type(exc).__name__})."
             write_atomic(status_file, encoded({**record, "state": "failed", "error": message}))
@@ -327,8 +439,8 @@ def run_stages(folder, meta, raw, readiness=None, key=None):
 
 
 def report(folder):
-    meta, _ = load_run(folder)
-    accepted = verify_receipts(folder, meta)
+    meta, raw = load_run(folder)
+    accepted = verify_receipts(folder, meta, parse_settings(raw["settings.toml"]))
     outcomes = {}
     for stage in STAGES:
         if stage in accepted:

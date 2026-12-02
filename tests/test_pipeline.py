@@ -1,6 +1,7 @@
 import contextlib
 import datetime as dt
 from io import StringIO
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -76,16 +77,71 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(confirmed["portal_state"], "candidate_confirmed_submission")
         self.assertEqual(self.invoke("confirm-applied", output["run_id"]), (confirmed, 0))
 
+    def test_startup_initializes_missing_files_and_runs_doctor(self):
+        self.populate()
+        path = self.root / "settings.toml"
+        path.unlink()
+        result, code = self.invoke()
+        self.assertEqual(code, 0, result)
+        self.assertTrue(result["ready"])
+        self.assertTrue(path.is_file())
+        self.assertEqual(self.invoke(), self.invoke("doctor"))
+        self.assertFalse((self.root / "runs").exists())
+
+    def test_receipts_bind_declared_inputs_and_preceding_stage(self):
+        self.populate()
+        prepared, code = self.prepare()
+        self.assertEqual(code, 0, prepared)
+        folder = Path(prepared["folder"])
+        prev = None
+        for stage in engine.STAGES:
+            receipt = engine.read_record(folder / stage / "receipt.json")
+            self.assertEqual(receipt["previous_receipt_sha256"], prev)
+            prev = engine.digest(engine.encoded(receipt))
+            for source, expected in receipt["inputs"].items():
+                if "#" in source:
+                    filename, field = source.split("#")
+                    data = engine.encoded(engine.read_record(folder / filename)[field])
+                else:
+                    data = (folder / source).read_bytes()
+                self.assertEqual(engine.digest(data), expected)
+        path = folder / "package/receipt.json"
+        original = engine.read_record(path)
+        self.assertEqual(set(original["inputs"]), {"ingest/job.json", "inputs/profile.json"})
+        for change in ({"inputs": {}}, {"previous_receipt_sha256": None}):
+            path.write_bytes(engine.encoded(original | change))
+            result, code = self.invoke("status", folder.name)
+            self.assertEqual(code, 1)
+            self.assertIn("package handoff", result["error"])
+
+    def test_resume_before_first_receipt_reuses_saved_doctor_result(self):
+        self.populate()
+        actual = engine.run_stages
+        def interrupt(folder, meta, raw, key=None):
+            if meta["source"]["kind"] == "demo":
+                return actual(folder, meta, raw, key)
+            raise KeyboardInterrupt
+        with patch.object(engine, "run_stages", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.prepare()
+        folder, = (self.root / "runs").iterdir()
+        self.assertFalse((folder / "preflight").exists())
+        with patch.object(readiness, "inspect", side_effect=AssertionError("repeated preflight")):
+            result, code = self.invoke("prepare", "--resume", folder.name)
+        self.assertEqual(code, 0, result)
+        self.assertEqual(engine.read_record(folder / "preflight/readiness.json"),
+                         engine.read_record(folder / "run.json")["readiness"])
+
     def test_local_artifacts_are_identical_across_processes(self):
         self.populate()
         (self.root / "settings.toml").write_text(
             'tailoring = "select"\noutreach_draft = true\n', encoding="utf-8")
         folders = []
-        for seed in ("7", "91"):
+        for seed, epoch, use_a85 in (("7", "0", "1"), ("91", "1700000000", "0")):
             child = subprocess.run(
                 [sys.executable, "-m", "career_ops", "--workspace", str(self.root),
                  "prepare", "--job", "jobs/job.json"],
-                cwd=readiness.EXAMPLES.parent, env={**os.environ, "PYTHONHASHSEED": seed},
+                cwd=readiness.EXAMPLES.parent, env={**os.environ, "PYTHONHASHSEED": seed,
+                    "SOURCE_DATE_EPOCH": epoch, "RL_useA85": use_a85},
                 capture_output=True, text=True, encoding="utf-8", check=True, timeout=75,
             )
             result = json.loads(child.stdout)
@@ -205,6 +261,22 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(contacts["verification"], "unverified_search_leads")
         self.assertEqual(len(contacts["leads"]), 1)
         self.assertEqual(contacts["leads"][0]["url"], "http://example.com/contact")
+        folder = Path(output["folder"])
+        with patch.object(providers, "request_api", side_effect=AssertionError("unexpected network")):
+            for stage in ("ingest", "contacts"):
+                receipt = engine.read_record(folder / stage / "receipt.json")
+                bundle = {}
+                for path, expected in receipt["inputs"].items():
+                    if path == "run.json#source":
+                        data = engine.encoded(engine.read_record(folder / "run.json")["source"])
+                    else:
+                        data = (folder / path).read_bytes()
+                    self.assertEqual(engine.digest(data), expected)
+                    bundle[path] = data
+                artifacts, reason = engine.stage_action(stage, bundle)
+                self.assertIsNone(reason)
+                for name, value in artifacts.items():
+                    self.assertEqual(engine.encoded(value), (folder / stage / name).read_bytes())
 
     def test_url_resume_reuses_accepted_posting_without_refetch(self):
         self.populate()
@@ -227,6 +299,47 @@ class PipelineTests(unittest.TestCase):
         self.assertEqual(code, 0, resumed)
         self.assertEqual(resumed["stages"]["ingest"]["attempt"], 1)
         self.assertEqual((folder / "ingest/source.json").read_bytes(), before)
+
+    def test_url_layout_uses_the_fetched_posting(self):
+        self.populate()
+        profile = fixture("profile.json")
+        profile["projects"] += [{"name": f"Exhibit {i}", "kind": "Personal"} for i in range(100)]
+        (self.root / "resume/profile.json").write_text(json.dumps(profile), encoding="utf-8")
+        (self.root / "settings.toml").write_text('tailoring="select"\nmax_pages=1\n', encoding="utf-8")
+        baseline, code = self.invoke("doctor")
+        self.assertEqual(code, 1)
+        self.assertIn("max_pages", baseline["checks"]["candidate_pdf"]["detail"])
+        url = "https://example.com/jobs/123"
+        with patch.object(providers, "credential", return_value="synthetic"), patch.object(
+            providers, "scrape", side_effect=[("<h1>Example Domain</h1>", "https://example.com/"), (job_html(), url)]
+        ):
+            result, code = self.invoke("prepare", "--url", url)
+        self.assertEqual(code, 0, result)
+        folder = Path(result["folder"])
+        check = engine.read_record(folder / "preflight/readiness.json")
+        self.assertEqual(check["checks"]["candidate_pdf"]["state"], "skipped")
+        self.assertEqual(engine.read_record(folder / "ats/pdf_verification.json")["pages"], 1)
+
+    def test_interrupted_http_response_is_reported_and_resumable(self):
+        self.populate()
+        (self.root / "settings.toml").write_text('contacts="firecrawl"\n', encoding="utf-8")
+        with patch.object(providers, "credential", return_value="synthetic"), patch.object(
+            providers, "build_opener"
+        ) as opener:
+            response = opener.return_value.open.return_value.__enter__.return_value
+            response.read.side_effect = IncompleteRead(b"", 12)
+            probe, code = self.invoke("doctor")
+            self.assertEqual(code, 1)
+            self.assertIn("interrupted", probe["checks"]["firecrawl_search"]["detail"])
+            with patch.object(providers, "probe", return_value={"firecrawl_search": None}):
+                failed, code = self.prepare()
+            self.assertEqual(code, 1)
+            self.assertEqual(failed["stages"]["contacts"]["state"], "failed")
+            self.assertEqual(failed["stages"]["package"]["state"], "blocked")
+            with patch.object(providers, "search", return_value=[]):
+                completed, code = self.invoke("prepare", "--resume", failed["run_id"])
+            self.assertEqual(code, 0, completed)
+            self.assertEqual(completed["stages"]["contacts"]["attempt"], 2)
 
     def test_provider_failure_can_resume_without_rebuilding_pdf(self):
         self.populate()
@@ -273,7 +386,7 @@ class PipelineTests(unittest.TestCase):
     def test_interruption_counts_as_attempt_and_attempts_are_bounded(self):
         self.populate()
         check, raw, _ = readiness.inspect(self.root, job_file=self.root / "jobs/job.json")
-        folder, meta = engine.start_run(self.root, raw, {"kind": "file", "path": str(self.root / "jobs/job.json")})
+        folder, meta = engine.start_run(self.root, raw, {"kind": "file", "path": str(self.root / "jobs/job.json")}, check)
         actual = engine.stage_action
 
         def interrupt(stage, *args):
@@ -283,7 +396,7 @@ class PipelineTests(unittest.TestCase):
 
         with patch.object(engine, "stage_action", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             with engine.locked(folder):
-                engine.run_stages(folder, meta, raw, check)
+                engine.run_stages(folder, meta, raw)
         self.assertEqual(engine.report(folder)["stages"]["resume"], {"state": "attempting", "attempt": 1})
         with patch.object(engine, "stage_action", side_effect=InputError("local rendering unavailable")):
             for attempt in (2, 3):
@@ -312,13 +425,14 @@ class SourceAndResumeTests(unittest.TestCase):
     def test_jsonld_parsing_rejects_expired_and_ambiguous_pages(self):
         current = dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)
         url = "https://example.com/jobs/1"
-        job, source = providers.job_from_html(job_html(), url, current)
+        source = providers.extract_posting(job_html())
+        job = providers.job_from_posting(source, url, current)
         self.assertEqual(job["description"], "Use Python & SQL.\nMaintain data imports.")
         self.assertEqual(job["title"], source["title"])
         with self.assertRaisesRegex(InputError, "closing date has passed"):
-            providers.job_from_html(job_html({"validThrough": "2025-12-31"}), url, current)
+            providers.job_from_posting(source | {"validThrough": "2025-12-31"}, url, current)
         with self.assertRaisesRegex(InputError, "unambiguous"):
-            providers.job_from_html(job_html() * 2, url, current)
+            providers.extract_posting(job_html() * 2)
 
     def test_select_preserves_experience_and_keeps_lists_without_matches(self):
         profile = parse_profile(fixture("profile.json"))
@@ -375,16 +489,14 @@ class SourceAndResumeTests(unittest.TestCase):
             resume.render_pdf(draft, settings, None)
 
     def test_duplicate_contact_titles_have_stable_order(self):
-        job = parse_job(fixture("job.json"))
         rows = [
             {"url": "https://example.com/c", "title": "Third"},
             {"url": "https://example.com/a", "title": "Z title"},
             {"url": "https://example.com/a"},
             {"url": "https://example.com/a", "title": "A title"},
         ]
-        with patch.object(providers, "search", side_effect=[rows, list(reversed(rows))]):
-            initial = providers.contact_leads(job, "synthetic_key")
-            shuffled = providers.contact_leads(job, "synthetic_key")
+        initial = providers.contact_leads(rows)
+        shuffled = providers.contact_leads(reversed(rows))
         self.assertEqual(initial, shuffled)
         self.assertEqual(initial["leads"][0], {"url": "https://example.com/a", "title": "A title"})
 

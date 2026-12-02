@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -43,9 +44,9 @@ def new_preparation(root, job_file, url):
     if not check["ready"]:
         return {"prepared": False, "readiness": check}, 1
     source = {"kind": "url", "url": url} if url is not None else {"kind": "file", "path": str(job_file)}
-    folder, meta = engine.start_run(root, raw, source)
+    folder, meta = engine.start_run(root, raw, source, check)
     with engine.locked(folder):
-        result = engine.run_stages(folder, meta, raw, check, key)
+        result = engine.run_stages(folder, meta, raw, key)
     return result, 0 if result["prepared"] else 1
 
 
@@ -53,12 +54,11 @@ def continue_preparation(root, run_id):
     folder = engine.run_folder(root, run_id)
     with engine.locked(folder):
         meta, raw = engine.load_run(folder)
-        accepted = engine.verify_receipts(folder, meta)
-        if not accepted:
-            raise InputError("No preflight receipt exists. Rerun prepare with the original job input.")
         engine.ensure_dependencies()
-        if meta.get("runtime") != engine.runtime_fingerprint():
+        if meta["contract"] != engine.CONTRACT or meta.get("runtime") != engine.runtime_fingerprint():
             raise InputError("Engine code, Python version or PDF dependencies changed. Start a fresh run.")
+        settings = parse_settings(raw["settings.toml"])
+        accepted = engine.verify_receipts(folder, meta, settings)
         current = local_inputs(root)
         if meta["source"]["kind"] == "file":
             current["job_input.json"] = Path(meta["source"]["path"])
@@ -67,7 +67,6 @@ def continue_preparation(root, run_id):
             data = read_bytes(path, limit) if path.exists() else None
             if data != raw.get(name):
                 raise InputError(f"Input changed at {path.name}. Start a fresh run.")
-        settings = parse_settings(raw["settings.toml"])
         needs_key = ("ingest" not in accepted and meta["source"]["kind"] == "url") or (
             "contacts" not in accepted and settings.contacts == "firecrawl")
         key = providers.credential(root) if needs_key else None
@@ -78,7 +77,7 @@ def continue_preparation(root, run_id):
 def parser():
     cli = argparse.ArgumentParser(description="Prepare a verified, local job application bundle.")
     cli.add_argument("--workspace", type=Path, default=Path.cwd(), help="Directory for local inputs and runs.")
-    commands = cli.add_subparsers(dest="command", required=True)
+    commands = cli.add_subparsers(dest="command")
     commands.add_parser("init", help="Create missing local input templates.")
     commands.add_parser("demo", help="Exercise the engine on a synthetic application in a temporary directory.")
     doctor = commands.add_parser("doctor", help="Check setup, build example PDFs and probe enabled providers.")
@@ -99,6 +98,10 @@ def dispatch(args):
     root = args.workspace.resolve()
     if not root.is_dir():
         raise InputError("Workspace directory is missing. Open the repository or give an existing --workspace.")
+    if args.command is None:
+        initialize(root)
+        result, _, _ = readiness.inspect(root)
+        return result, 0 if result["ready"] else 1
     if args.command == "init":
         return initialize(root), 0
     if args.command == "demo":
@@ -131,4 +134,10 @@ def main():
 
 
 if __name__ == "__main__":
+    # ReportLab reads these process-wide variables even with invariant=True.
+    # Set the rendering environment once, in the dedicated CLI process.
+    os.environ["SOURCE_DATE_EPOCH"] = "946684800"
+    for name in tuple(os.environ):
+        if name.startswith("RL_"):
+            del os.environ[name]
     sys.exit(main())

@@ -2,6 +2,7 @@
 
 import datetime as dt
 from html.parser import HTMLParser
+from http.client import HTTPException
 import json
 import os
 import re
@@ -61,6 +62,8 @@ def request_api(action, payload, key):
         else:
             hint = "Check the provider status or verify the posting manually."
         raise InputError(f"Firecrawl {action} returned HTTP {code}. {hint}") from exc
+    except HTTPException as exc:
+        raise InputError(f"Firecrawl {action} response was interrupted. Retry the operation.") from exc
     except (OSError, URLError) as exc:
         raise InputError(f"Firecrawl {action} could not connect. Check network access and retry.") from exc
     if len(content) > MAX_RESPONSE:
@@ -171,14 +174,17 @@ class DescriptionText(HTMLParser):
             self.parts.append(data)
 
 
-def job_from_html(html, final_url, observed_at):
+def extract_posting(html):
     parser = StructuredData()
     parser.feed(html)
     parser.close()
     candidates = list(postings(parser.documents))
     if len(candidates) != 1:
         raise InputError(f"Expected one unambiguous schema.org JobPosting in the page. {MANUAL}")
-    entry = candidates[0]
+    return candidates[0]
+
+
+def job_from_posting(entry, final_url, observed_at):
     description = entry.get("description")
     organization = entry.get("hiringOrganization")
     if not isinstance(description, str) or not isinstance(organization, dict):
@@ -204,30 +210,33 @@ def job_from_html(html, final_url, observed_at):
     text.close()
     company = organization.get("name")
     body = "\n".join(line.strip() for line in "".join(text.parts).splitlines() if line.strip())
-    job = parse_job({"title": entry.get("title"), "company": company,
+    return parse_job({"title": entry.get("title"), "company": company,
                      "description": body, "url": final_url}, "JobPosting")
-    return job, entry
 
 
-def intake(url, key, observed_at):
+def observe_posting(url, key, observed_at):
     html, final_url = scrape(url, key)
-    job, entry = job_from_html(html, final_url, observed_at)
-    evidence = {
+    return {
         "method": "firecrawl_raw_html_jobposting",
         "requested_url": url,
         "source_url": final_url,
         "observed_at": observed_at.isoformat(),
-        "jobposting": entry,
+        "jobposting": extract_posting(html),
     }
-    return job, evidence
 
 
-def contact_leads(job, key):
+def observe_contacts(job, key):
     # Scope the request to posted company words. Avoid interpreting source punctuation as query operators.
     company = " ".join(re.findall(r"[^\W_]+", job["company"]))[:160]
     if not company:
         raise InputError("Contact search needs a company name with letters or digits.")
-    rows = search(f'"{company}" careers recruitment contact', key)
+    query = f'"{company}" careers recruitment contact'
+    rows = search(query, key)
+    return {"query": query, "rows": [{"url": row["url"], "title": row.get("title")}
+                                     for row in rows]}
+
+
+def contact_leads(rows):
     leads = {}
     for row in rows:
         url = row["url"]

@@ -1,0 +1,11 @@
+{
+  "career-ops-doctor": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -c \"import json, pathlib, subprocess, sys; event = json.load(sys.stdin); cwd = event.get('cwd') or event['workspacePaths'][0]; root = subprocess.check_output(['git', 'rev-parse', '--show-toplevel'], cwd=cwd, text=True).strip(); sys.exit(subprocess.call([sys.executable, str(pathlib.Path(root) / 'scripts/session_start.py'), 'antigravity']))\"",
+        "timeout": 120
+      }
+    ]
+  }
+}

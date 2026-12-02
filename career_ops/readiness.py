@@ -16,9 +16,10 @@ def smoke():
         "settings.toml": b'tailoring = "select"\noutreach_draft = true\n',
     }
     with tempfile.TemporaryDirectory(prefix="career-ops-") as work:
-        folder, meta = engine.start_run(Path(work), raw, {"kind": "demo"})
+        folder, meta = engine.start_run(Path(work), raw, {"kind": "demo"},
+                                        {"ready": True, "scope": "synthetic example"})
         with engine.locked(folder):
-            result = engine.run_stages(folder, meta, raw, {"ready": True, "scope": "synthetic example"})
+            result = engine.run_stages(folder, meta, raw)
         if not result["prepared"]:
             stage = next(name for name, state in result["stages"].items() if state["state"] == "failed")
             raise InputError(f"Synthetic example failed at {stage}. {result['stages'][stage]['error']}")
@@ -127,7 +128,9 @@ def inspect(root, job_file=None, url_intake=False, posting_url=None):
         pdf = resume.render_pdf(draft, settings, font)
         return resume.verify_pdf(pdf, draft, settings, terms)["pages"]
 
-    if dependencies and profile and settings and checks["font_file"]["state"] != "failed":
+    if url_intake and settings and settings.tailoring in ("select", "reorder"):
+        skip("candidate_pdf", "Job-specific layout will be rendered and verified after URL intake.")
+    elif dependencies and profile and settings and checks["font_file"]["state"] != "failed":
         pages = check("candidate_pdf", own_resume, "Use the PDF error to correct the indicated resume or settings field.")
         if pages:
             checks["candidate_pdf"]["pages"] = pages
